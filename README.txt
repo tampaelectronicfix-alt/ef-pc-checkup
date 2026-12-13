@@ -1,0 +1,101 @@
+ELECTRONIC FIX - PC CHECKUP  v6.0
+==================================
+
+HOW TO RUN
+1. Copy this whole folder to a USB drive.
+2. On the customer's PC, double-click Run-Checkup.bat and click "Yes".
+3. Type the RepairDesk ticket # and choose Check-in or Pickup.
+4. Auto tests tab: tick the tests and click RUN CHECKUP.
+5. Hardware tab: run any hands-on tests and mark each Pass or Fail.
+6. Fixes tab: create a restore point FIRST, then run any fixes.
+7. Click SAVE REPORTS. Two reports go in the "Reports" folder on the USB drive:
+     ...-CUSTOMER.html  plain-English summary with your logo (opens to print/PDF)
+     ...-TECH.html      full technical details for the bench
+   (plus ...-BATTERY.html for laptops)
+
+BEFORE & AFTER
+At check-in, run the checkup in Check-in mode. At pickup, use the SAME ticket #,
+choose Pickup and run it again. The reports show what got better
+(startup programs, junk files, free space, speed and so on).
+Check-in snapshots are saved in Reports\Snapshots on the USB drive.
+
+If Windows says the files are blocked: right-click each file -> Properties ->
+tick "Unblock" -> OK.
+
+NEW IN v6
+- PC Health Score (0-100) after every checkup: shown in the window, on both
+  reports, in the copied notes and in the before / after table.
+- Add Electronic Fix to Windows (Fixes tab, also part of FULL SERVICE):
+  puts your name, phone and website in Settings > System > About and adds an
+  "Electronic Fix Support" shortcut on the desktop. Untick to remove it - the
+  computer maker's original info is put back. Each saved report also leaves
+  a service record, so next time the tool shows "Serviced by Electronic Fix
+  before" with the date, ticket and health score.
+- Auto-update: put the update location in Settings as UpdateUrl. On start the
+  tool checks it and offers to update itself (settings.json is never touched,
+  the old version is kept as EF-PC-Checkup.ps1.bak). Fixes > Check for tool
+  updates checks on demand.
+  The update location needs: version.txt (e.g. 6.0), EF-PC-Checkup.ps1 and
+  optionally files.txt (one extra file name per line, e.g. README.txt).
+
+NEW IN v4
+- Ticket "Look up": finds the RepairDesk ticket and shows the customer and
+  device (asks for your RepairDesk API key once - saved in settings.json).
+  RepairDesk's API can't attach files, so use "Copy summary" and paste it
+  into the ticket notes.
+- Refurb mode: ticks every test plus "Refurb ready check" (old accounts,
+  personal files, Microsoft account, activation, BitLocker, drivers, battery,
+  hardware tests). Do the Hardware tab tests BEFORE running it.
+- Disk speed test (auto tests, unticked by default - takes 1-2 minutes).
+- Stress test (Hardware tab): all CPU cores at 100% with live temperature.
+- Recommended repairs / upgrades: built from the results (HDD -> SSD, low RAM,
+  battery, overheating, failed hardware tests...). Put your prices in
+  settings.json (Fixes > Settings). Set "ShowRecommendationsOnCustomerReport"
+  to false to keep them on the technician report only.
+- Fixes tab: FULL SERVICE (one click), Back up customer data, Restore from
+  backup, Malware scan (Defender quick / full / offline), Reset browsers,
+  Install apps, Update everything, Settings.
+- Browser extensions are listed in the Bloatware check; adware-style names
+  are flagged.
+
+SETTINGS.JSON
+Prices, the app list for "Install apps", the RepairDesk API key and the
+startup apps that FULL SERVICE turns off. Edit it with Fixes > Settings
+(Notepad opens; save and close it and the tool reloads it).
+Keep this USB drive safe: settings.json holds your RepairDesk API key, and
+backups hold customers' Wi-Fi passwords and Windows keys.
+
+AUTO TESTS
+System info, performance and slowness, temperatures, drivers, network and speed
+test, storage and SMART, junk files, bloatware and scam check (remote access
+apps, fake cleaners, trial antivirus, hosts file, proxy), battery health,
+Windows and security, Windows 11 readiness, BitLocker, crash history.
+
+HARDWARE TESTS
+Keyboard, screen and dead pixels, webcam, microphone, speakers (left/right),
+USB ports, touchpad/touchscreen.
+
+FIXES (each one asks before running)
+- Create restore point - do this first
+- Startup apps - tick/untick what starts with Windows (same switch as Task
+  Manager, nothing deleted, can be turned back on). Red KEEP items = drivers.
+- Cleaner - temp files, Windows Update and Delivery Optimization caches,
+  Chrome/Edge/Firefox cache (passwords and history kept), error reports.
+  Crash dumps and Recycle Bin are optional and unticked by default.
+- Remove programs - bloatware, trialware and scam remote-access apps are
+  listed first in red. Runs each program's own uninstaller one at a time.
+- Turn off ads, tips and pop-ups - tips, auto-installing apps, Settings ads,
+  "Finish setting up" screens, lock screen ads, Start menu promotions,
+  File Explorer ads, Bing in Start search, news widget, Copilot button,
+  advertising ID, Game Bar recording, all notifications. Ticked = OFF;
+  untick to turn something back on. Applies to the signed-in account.
+- Power plan: Balanced, flush DNS, reset network, fix Windows Update,
+  system file repair (DISM + SFC), memory test.
+
+Everything you do in the Fixes tab is listed under "Work performed" on the
+customer report.
+
+Keep logo.png in this folder - it puts the Electronic Fix logo on the app and reports.
+
+Only the Fixes tab changes anything on the computer. The tests only read.
+Customer files and the Recycle Bin are never deleted.
