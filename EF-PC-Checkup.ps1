@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v6.1
+    Electronic Fix - PC Checkup  v6.2
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -368,7 +368,7 @@ public class EFResultList : Panel {
     exit
 }
 
-$script:Version = '6.1'
+$script:Version = '6.2'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -996,7 +996,7 @@ function Compare-Snapshot {
     $path = Join-Path (Join-Path (Get-ReportFolder) 'Snapshots') ((Get-TicketKey) + '-checkin.json')
     Write-Result HEAD 'Before & After'
     if (-not (Test-Path -LiteralPath $path)) {
-        Write-Result WARN "No check-in snapshot found for $(Get-TicketKey) - run a Check-in checkup first (same ticket #)"
+        Write-Result WARN "No check-in snapshot found for $(Get-TicketKey) - run a Check-in checkup on this computer first"
         return
     }
     $before = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
@@ -1815,7 +1815,7 @@ function Read-Settings {
         try { $s = Get-Content -LiteralPath $script:SettingsPath -Raw | ConvertFrom-Json } catch {}
     }
     if (-not $s) {
-        $s = [pscustomobject]@{ RepairDeskApiKey = ''; ShowRecommendationsOnCustomerReport = $true; Prices = [pscustomobject]@{}; Apps = @(); FullServiceStartupDisable = @() }
+        $s = [pscustomobject]@{ ShowRecommendationsOnCustomerReport = $true; Prices = [pscustomobject]@{}; Apps = @(); FullServiceStartupDisable = @() }
     }
     $script:Settings = $s
 }
@@ -1991,38 +1991,6 @@ function Write-Suggestions {
 }
 
 # ================================================================== REPAIRDESK
-function Find-RepairDeskTicket {
-    $num = $ticketBox.Text.Trim()
-    if (-not $num) { [void][System.Windows.Forms.MessageBox]::Show('Type a ticket number first.', 'RepairDesk'); return }
-    if (-not (Assert-Online 'look up RepairDesk tickets')) { return }
-    if (-not $script:Settings.RepairDeskApiKey) {
-        $k = [Microsoft.VisualBasic.Interaction]::InputBox("Paste your RepairDesk API key.`r`n`r`n(RepairDesk > Store Settings > Other Information > API KEY)`r`n`r`nIt is saved in settings.json on this USB drive - keep the drive safe.", 'RepairDesk API key', '')
-        if (-not $k) { return }
-        $script:Settings.RepairDeskApiKey = $k.Trim()
-        Save-Settings
-    }
-    $customerLabel.Text = 'Looking up ticket...'
-    [System.Windows.Forms.Application]::DoEvents()
-    try {
-        $url = 'https://api.repairdesk.co/api/web/v1/tickets?api_key=' + [uri]::EscapeDataString($script:Settings.RepairDeskApiKey) + '&keyword=' + [uri]::EscapeDataString($num)
-        $resp = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 20 -UseBasicParsing
-        $json = $resp | ConvertTo-Json -Depth 12 -Compress
-        if ($json -notmatch [regex]::Escape($num)) { $customerLabel.Text = "Ticket $num not found"; return }
-        $name = ''; $device = ''
-        if ($json -match '"(?:fullName|full_name|customer_name|fullname)"\s*:\s*"([^"]+)"') { $name = $matches[1] }
-        elseif ($json -match '"first_name"\s*:\s*"([^"]*)".{0,200}?"last_name"\s*:\s*"([^"]*)"') { $name = ($matches[1] + ' ' + $matches[2]).Trim() }
-        if ($json -match '"(?:device_name|deviceName|model_name|device)"\s*:\s*"([^"]+)"') { $device = $matches[1] }
-        $script:CustomerName = $name
-        $script:TicketDevice = $device
-        $txt = 'Found: '
-        if ($name) { $txt += $name } else { $txt += "ticket $num" }
-        if ($device) { $txt += " - $device" }
-        $customerLabel.Text = $txt
-    } catch {
-        $customerLabel.Text = 'Lookup failed (check API key / internet)'
-    }
-}
-
 function Get-TextSummary {
     $nl = "`r`n"
     $t = "Electronic Fix PC Checkup - $(Get-Date -Format 'MMM d, yyyy h:mm tt')$nl"
@@ -3305,7 +3273,7 @@ header.logo img{height:64px}header.logo p{margin:0;font-size:20px;color:#cc0000;
     }
     $tech = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>$base</title><style>$css</style></head><body>" +
             (& $makeHeader 'PC Checkup - Technician Report') + "<main>" +
-            "<table class='meta'><tr><td><b>Ticket</b></td><td>$(& $enc $ticket)</td></tr>$custRow<tr><td><b>Computer</b></td><td>$(& $enc $script:Model) ($env:COMPUTERNAME)</td></tr><tr><td><b>Date</b></td><td>$dateText</td></tr></table>" +
+            "<table class='meta'>$custRow<tr><td><b>Computer</b></td><td>$(& $enc $script:Model) ($env:COMPUTERNAME)</td></tr><tr><td><b>Date</b></td><td>$dateText</td></tr></table>" +
             $sb.ToString() + "<footer>Electronic Fix  |  $ShopFooter</footer></main></body></html>"
     $techPath = Join-Path $folder "$base-TECH.html"
     Set-Content -LiteralPath $techPath -Value $tech -Encoding UTF8
@@ -3376,7 +3344,7 @@ header.logo img{height:64px}header.logo p{margin:0;font-size:20px;color:#cc0000;
     }
     $cust = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>$base</title><style>$css</style></head><body>" +
             (& $makeHeader 'Computer Health Report') + "<main>" +
-            "<table class='meta'><tr><td><b>Ticket</b></td><td>$(& $enc $ticket)</td></tr>$custRow<tr><td><b>Computer</b></td><td>$(& $enc $script:Model)</td></tr><tr><td><b>Date</b></td><td>$dateText</td></tr></table>" +
+            "<table class='meta'>$custRow<tr><td><b>Computer</b></td><td>$(& $enc $script:Model)</td></tr><tr><td><b>Date</b></td><td>$dateText</td></tr></table>" +
             "<div class='overall' style='background:$ocolor'>$overall</div>" + $cb.ToString() +
             "<footer><b>Thank you for choosing Electronic Fix!</b> Questions about this report? Just give us a call.<br>$ShopFooter</footer>" +
             "</main></body></html>"
@@ -3475,49 +3443,15 @@ $netDot.Font = New-Object System.Drawing.Font('Segoe UI', 9.75, [System.Drawing.
 $netDot.SetState([System.Drawing.Color]::FromArgb(176, 181, 187), 'Checking internet...', $cMuted)
 $header.Controls.Add($netDot)
 
+# Not shown: kept empty so reports and before/after use the computer name
 $customerLabel = New-Object System.Windows.Forms.Label
-$customerLabel.Text = 'No ticket looked up'
-$customerLabel.AutoEllipsis = $true
-$customerLabel.ForeColor = $cMuted
-$customerLabel.Font = New-Object System.Drawing.Font('Segoe UI', 9)
-$header.Controls.Add($customerLabel)
-
-$ticketWrap = New-Object EFCard
-$ticketWrap.FillColor = $cBg
-$ticketWrap.BorderColor = $cLine
-$ticketWrap.Radius = 8
-$header.Controls.Add($ticketWrap)
 $ticketBox = New-Object System.Windows.Forms.TextBox
-$ticketBox.BorderStyle = 'None'
-$ticketBox.BackColor = $cBg
-$ticketBox.Font = New-Object System.Drawing.Font('Segoe UI', 10.5)
-$ticketWrap.Controls.Add($ticketBox)
-$ticketHint = New-Object System.Windows.Forms.Label
-$ticketHint.Text = 'Ticket #'
-$ticketHint.ForeColor = [System.Drawing.Color]::FromArgb(150, 155, 162)
-$ticketHint.BackColor = $cBg
-$ticketHint.Font = New-Object System.Drawing.Font('Segoe UI', 10.5)
-$ticketHint.AutoSize = $true
-$ticketWrap.Controls.Add($ticketHint)
-$ticketHint.BringToFront()
-$ticketHint.Add_Click({ $ticketBox.Focus() })
-$ticketBox.Add_TextChanged({ $ticketHint.Visible = ($ticketBox.Text.Length -eq 0) })
-$ticketBox.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Enter') { $e.SuppressKeyPress = $true; Find-RepairDeskTicket } })
-
-$lookupBtn = New-EFButton 'Look up' { Find-RepairDeskTicket }
-$header.Controls.Add($lookupBtn)
 
 $layoutHeader = {
     $w = $form.ClientSize.Width
     $header.SetBounds(0, 0, $w, 76)
     $accent.SetBounds(0, 73, $w, 3)
-    $lookupBtn.SetBounds($w - 22 - 88, 20, 88, 34)
-    $ticketWrap.SetBounds($lookupBtn.Left - 8 - 170, 20, 170, 34)
-    $ticketBox.SetBounds(12, 8, 150, 22)
-    $ticketHint.Location = New-Object System.Drawing.Point(10, 7)
-    $colX = $ticketWrap.Left - 14 - 260
-    $netDot.SetBounds($colX, 10, 260, 26)
-    $customerLabel.SetBounds($colX + 22, 38, 238, 22)
+    $netDot.SetBounds($w - 24 - 300, 25, 300, 26)
 }
 
 # ---------------------------------------------------------------- cards
@@ -3656,7 +3590,7 @@ $fixList = @(
     @('Add Electronic Fix to Windows...', $FixBrand),
     @('Power plan: Balanced', $FixPower), @('Flush DNS', $FixDns), @('Reset network', $FixNetwork),
     @('Fix Windows Update', $FixWindowsUpdate), @('System file repair (DISM + SFC)', $FixSfc),
-    @('Memory test (restarts PC)', $FixMemTest), @('Check for tool updates', $FixToolUpdate), @('Settings (prices, apps, RepairDesk key)', $FixSettings)
+    @('Memory test (restarts PC)', $FixMemTest), @('Check for tool updates', $FixToolUpdate), @('Settings (prices, apps, shop info)', $FixSettings)
 )
 $y = 28
 foreach ($fx in $fixList) { New-SideButton $tabFix $fx[0] $y $fx[1]; $y += 42 }
@@ -3814,7 +3748,7 @@ $netTimer.Add_Tick({ Update-NetStatus })
 # ---------------------------------------------------------------- actions
 $copyBtn.Add_Click({
     if ($script:Report.Count -eq 0 -and $script:HwResults.Count -eq 0 -and $script:FixLog.Count -eq 0) { Set-Status 'Nothing to copy yet.'; return }
-    try { [System.Windows.Forms.Clipboard]::SetText((Get-TextSummary)); Set-Status 'Notes copied - paste them into the RepairDesk ticket.' }
+    try { [System.Windows.Forms.Clipboard]::SetText((Get-TextSummary)); Set-Status 'Notes copied - paste them into your repair notes.' }
     catch { Set-Status "Could not copy: $($_.Exception.Message)" }
 })
 
@@ -3887,7 +3821,7 @@ $newBtn.Add_Click({
     Set-Mode $rbIn
     $script:Report.Clear(); $script:HwResults.Clear(); $script:FixLog.Clear(); $script:Compare.Clear(); $script:Metrics.Clear()
     $script:BatteryReportHtml = $null; $script:LastHead = ''; $script:Model = ''
-    $script:Facts = @{}; $script:CustomerName = ''; $script:TicketDevice = ''; $customerLabel.Text = 'No ticket looked up'
+    $script:Facts = @{}; $script:CustomerName = ''; $script:TicketDevice = ''; $customerLabel.Text = ''
     Clear-Results
     Show-Welcome
     $progress.Value = 0
@@ -3901,12 +3835,11 @@ function Show-Welcome {
         $out.AddRow('INFO', 'Serviced by Electronic Fix before', $rec)
     }
     $out.AddHeader('Getting started')
-    $out.AddRow('INFO', 'Step 1', 'Type the ticket number and press Look up')
-    $out.AddRow('INFO', 'Step 2', 'Pick Check-in, Pickup or Refurb')
-    $out.AddRow('INFO', 'Step 3', 'Tests: tick what to check, then Run checkup')
-    $out.AddRow('INFO', 'Step 4', 'Hardware: keyboard, screen, camera, speakers, USB, touch, stress')
-    $out.AddRow('INFO', 'Step 5', 'Fixes: make a restore point first, then any fixes')
-    $out.AddRow('INFO', 'Step 6', 'Save reports makes the customer and technician reports')
+    $out.AddRow('INFO', 'Step 1', 'Pick Check-in, Pickup or Refurb')
+    $out.AddRow('INFO', 'Step 2', 'Tests: tick what to check, then Run checkup')
+    $out.AddRow('INFO', 'Step 3', 'Hardware: keyboard, screen, camera, speakers, USB, touch, stress')
+    $out.AddRow('INFO', 'Step 4', 'Fixes: make a restore point first, then any fixes')
+    $out.AddRow('INFO', 'Step 5', 'Save reports makes the customer and technician reports')
     if (-not $script:IsAdmin) { $out.AddRow('WARN', 'Not running as Administrator', 'Start the tool with Run-Checkup.bat for full results') }
 }
 

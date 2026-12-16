@@ -1,10 +1,10 @@
-ELECTRONIC FIX - PC CHECKUP  v6.0
+ELECTRONIC FIX - PC CHECKUP  v6.2
 ==================================
 
 HOW TO RUN
 1. Copy this whole folder to a USB drive.
 2. On the customer's PC, double-click Run-Checkup.bat and click "Yes".
-3. Type the RepairDesk ticket # and choose Check-in or Pickup.
+3. Choose Check-in, Pickup or Refurb.
 4. Auto tests tab: tick the tests and click RUN CHECKUP.
 5. Hardware tab: run any hands-on tests and mark each Pass or Fail.
 6. Fixes tab: create a restore point FIRST, then run any fixes.
@@ -14,7 +14,7 @@ HOW TO RUN
    (plus ...-BATTERY.html for laptops)
 
 BEFORE & AFTER
-At check-in, run the checkup in Check-in mode. At pickup, use the SAME ticket #,
+At check-in, run the checkup in Check-in mode. At pickup, on the same computer,
 choose Pickup and run it again. The reports show what got better
 (startup programs, junk files, free space, speed and so on).
 Check-in snapshots are saved in Reports\Snapshots on the USB drive.
@@ -30,7 +30,7 @@ NEW IN v6
   "Electronic Fix Support" shortcut on the desktop. Untick to remove it - the
   computer maker's original info is put back. Each saved report also leaves
   a service record, so next time the tool shows "Serviced by Electronic Fix
-  before" with the date, ticket and health score.
+  before" with the date and health score.
 - Auto-update: put the update location in Settings as UpdateUrl. On start the
   tool checks it and offers to update itself (settings.json is never touched,
   the old version is kept as EF-PC-Checkup.ps1.bak). Fixes > Check for tool
@@ -39,10 +39,6 @@ NEW IN v6
   optionally files.txt (one extra file name per line, e.g. README.txt).
 
 NEW IN v4
-- Ticket "Look up": finds the RepairDesk ticket and shows the customer and
-  device (asks for your RepairDesk API key once - saved in settings.json).
-  RepairDesk's API can't attach files, so use "Copy summary" and paste it
-  into the ticket notes.
 - Refurb mode: ticks every test plus "Refurb ready check" (old accounts,
   personal files, Microsoft account, activation, BitLocker, drivers, battery,
   hardware tests). Do the Hardware tab tests BEFORE running it.
@@ -59,11 +55,10 @@ NEW IN v4
   are flagged.
 
 SETTINGS.JSON
-Prices, the app list for "Install apps", the RepairDesk API key and the
-startup apps that FULL SERVICE turns off. Edit it with Fixes > Settings
+Prices, shop info, the update address, the app list for "Install apps" and
+the startup apps that FULL SERVICE turns off. Edit it with Fixes > Settings
 (Notepad opens; save and close it and the tool reloads it).
-Keep this USB drive safe: settings.json holds your RepairDesk API key, and
-backups hold customers' Wi-Fi passwords and Windows keys.
+Keep backups safe: they hold customers' Wi-Fi passwords and Windows keys.
 
 AUTO TESTS
 System info, performance and slowness, temperatures, drivers, network and speed
