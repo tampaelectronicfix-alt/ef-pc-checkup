@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v8.1
+ELECTRONIC FIX - PC CHECKUP  v8.2
 ==================================
 
 HOW TO RUN
@@ -130,3 +130,8 @@ Keep logo.png in this folder - it puts the Electronic Fix logo on the app and re
 
 Only the Fixes tab changes anything on the computer. The tests only read.
 Customer files and the Recycle Bin are never deleted.
+
+THIRD-PARTY TOOLS
+Malwarebytes AdwCleaner is made by Malwarebytes, not Electronic Fix. This tool does
+not include, download, run or control it - the Malware scan menu only opens the
+official Malwarebytes page. Use AdwCleaner under Malwarebytes' own license agreement.

@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v8.1
+    Electronic Fix - PC Checkup  v8.2
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -431,7 +431,7 @@ public static class EFShell {
     exit
 }
 
-$script:Version = '8.1'
+$script:Version = '8.2'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -2464,7 +2464,7 @@ function Show-MalwareScan {
     }
     $f = New-Object System.Windows.Forms.Form
     $f.Text = 'Electronic Fix - Malware scan'
-    $f.Size = New-Object System.Drawing.Size(460, 352)
+    $f.Size = New-Object System.Drawing.Size(460, 404)
     $f.StartPosition = 'CenterScreen'
     $f.BackColor = [System.Drawing.Color]::White
     $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
@@ -2482,7 +2482,8 @@ function Show-MalwareScan {
     & $mk '  Full scan (opens in its own window, can take hours)' 66 'full'
     & $mk '  Offline scan (restarts the PC - for stubborn infections)' 118 'offline'
     & $mk '  Microsoft Safety Scanner (second opinion)' 170 'safety'
-    & $mk '  Cancel' 242 ''
+    & $mk '  Malwarebytes AdwCleaner - open official download page' 222 'adw'
+    & $mk '  Cancel' 294 ''
     [void]$f.ShowDialog()
     switch ($state.Choice) {
         'quick' {
@@ -2513,7 +2514,21 @@ function Show-MalwareScan {
             if ("$r" -eq 'Yes') { Add-FixEntry FIX 'Malware scan - Defender offline scan scheduled (PC restarts)'; Start-MpWDOScan }
         }
         'safety' { Invoke-SafetyScanner }
+        'adw'    { Open-AdwCleanerPage }
     }
+}
+
+# AdwCleaner is Malwarebytes' software under its own license. This tool does NOT
+# download, bundle, launch, script or read AdwCleaner - it only opens the official page.
+function Open-AdwCleanerPage {
+    $msg = "Malwarebytes AdwCleaner removes adware, junk toolbars and browser hijackers.`r`n`r`n" +
+        "It is made by Malwarebytes, not Electronic Fix, and is used under Malwarebytes' own license agreement. " +
+        "This tool only opens the official download page - download it and run it yourself, then review what it finds before cleaning.`r`n`r`n" +
+        "Open the official Malwarebytes AdwCleaner page now?"
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, 'Malwarebytes AdwCleaner', 'YesNo', 'Information')
+    if ("$r" -ne 'Yes') { return }
+    Start-Process 'https://www.malwarebytes.com/adwcleaner'
+    Add-FixEntry INFO 'Malwarebytes AdwCleaner - official download page opened (run separately by the tech)'
 }
 
 function Invoke-BrowserReset {
