@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v8.3
+    Electronic Fix - PC Checkup  v9.0
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -148,10 +148,22 @@ public class EFProgress : Control {
     int max = 100, val = 0;
     public Color BarColor = Color.FromArgb(204, 0, 0);
     public Color TrackColor = Color.FromArgb(236, 238, 241);
+    Timer anim;
+    int phase = 0;
+    bool busy = false;
     public EFProgress() {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
         Height = 6;
+        anim = new Timer();
+        anim.Interval = 30;
+        anim.Tick += delegate { phase = (phase + 2) % 140; Invalidate(); };
     }
+    // Busy = a moving bar when we can't tell how long something takes
+    public bool Busy {
+        get { return busy; }
+        set { busy = value; if (busy) anim.Start(); else anim.Stop(); Invalidate(); }
+    }
+    protected override void Dispose(bool disposing) { if (disposing && anim != null) anim.Dispose(); base.Dispose(disposing); }
     public int Maximum { get { return max; } set { max = Math.Max(1, value); Invalidate(); } }
     public int Value { get { return val; } set { val = Math.Max(0, Math.Min(max, value)); Invalidate(); } }
     protected override void OnPaint(PaintEventArgs e) {
@@ -161,6 +173,16 @@ public class EFProgress : Control {
         float rad = Height / 2f;
         using (GraphicsPath p = EFDraw.Round(new RectangleF(0, 0, Width - 1, Height - 1), rad))
         using (SolidBrush b = new SolidBrush(TrackColor)) g.FillPath(b, p);
+        if (busy) {
+            float seg = (Width - 1) * 0.28f;
+            float x = ((Width - 1) + seg) * phase / 140f - seg;
+            float x0 = Math.Max(0, x), x1 = Math.Min(Width - 1, x + seg);
+            if (x1 - x0 >= Height) {
+                using (GraphicsPath p = EFDraw.Round(new RectangleF(x0, 0, x1 - x0, Height - 1), rad))
+                using (SolidBrush b = new SolidBrush(BarColor)) g.FillPath(b, p);
+            }
+            return;
+        }
         float w = (Width - 1) * (float)val / max;
         if (w >= Height) {
             using (GraphicsPath p = EFDraw.Round(new RectangleF(0, 0, w, Height - 1), rad))
@@ -228,7 +250,7 @@ public class EFStatusDot : Control {
 
 // Results list: section headers + rows with dot, item, detail, status pill
 public class EFResultList : Panel {
-    class Row { public bool Header; public string Status; public string Item; public string Detail; public string Action; }
+    class Row { public bool Header; public bool Collapsed; public string Status; public string Item; public string Detail; public string Action; }
     List<Row> rows = new List<Row>();
     string filter = null;
     public string Filter {
@@ -236,18 +258,40 @@ public class EFResultList : Panel {
         set { filter = string.IsNullOrEmpty(value) ? null : value; UpdateSize(); AutoScrollPosition = new Point(0, 0); Invalidate(); }
     }
     List<Row> VisibleRows() {
-        if (filter == null) return rows;
         List<Row> v = new List<Row>();
-        Row pendingHead = null;
+        Row head = null;
+        bool headAdded = false;
         foreach (Row r in rows) {
-            if (r.Header) { pendingHead = r; continue; }
-            if (r.Status == filter) {
-                if (pendingHead != null) { v.Add(pendingHead); pendingHead = null; }
-                v.Add(r);
+            if (r.Header) {
+                head = r; headAdded = false;
+                if (filter == null) { v.Add(r); headAdded = true; }
+                continue;
             }
+            if (filter != null && r.Status != filter) continue;
+            if (head != null && !headAdded) { v.Add(head); headAdded = true; }
+            if (head != null && head.Collapsed) continue;
+            v.Add(r);
         }
         return v;
     }
+    // Counts of the rows under a section header
+    void SectionCounts(Row head, out int total, out int fail, out int warn) {
+        total = 0; fail = 0; warn = 0;
+        bool inside = false;
+        foreach (Row r in rows) {
+            if (r.Header) { if (inside) break; inside = (r == head); continue; }
+            if (!inside) continue;
+            if (filter != null && r.Status != filter) continue;
+            total++;
+            if (r.Status == "FAIL") fail++;
+            if (r.Status == "WARN") warn++;
+        }
+    }
+    public void SetAllCollapsed(bool collapsed) {
+        foreach (Row r in rows) if (r.Header) r.Collapsed = collapsed;
+        UpdateSize(); AutoScrollPosition = new Point(0, 0); Invalidate();
+    }
+    public int HeaderCount { get { int n = 0; foreach (Row r in rows) if (r.Header) n++; return n; } }
     const int HeadH = 36, RowH = 34;
     public EFResultList() {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
@@ -269,7 +313,7 @@ public class EFResultList : Panel {
         int y = 8 + AutoScrollPosition.Y;
         foreach (Row r in VisibleRows()) {
             int h = r.Header ? HeadH : RowH;
-            if (mouseY >= y && mouseY < y + h) return r.Header ? null : r;
+            if (mouseY >= y && mouseY < y + h) return r;
             y += h;
         }
         return null;
@@ -277,13 +321,18 @@ public class EFResultList : Panel {
     protected override void OnMouseMove(MouseEventArgs e) {
         base.OnMouseMove(e);
         Row r = HitTest(e.Y);
-        if (r != null && r.Action.Length == 0) r = null;
+        if (r != null && !r.Header && r.Action.Length == 0) r = null;
         if (r != hoverRow) { hoverRow = r; Cursor = r != null ? Cursors.Hand : Cursors.Default; Invalidate(); }
     }
     protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (hoverRow != null) { hoverRow = null; Cursor = Cursors.Default; Invalidate(); } }
     protected override void OnMouseClick(MouseEventArgs e) {
         base.OnMouseClick(e);
         Row r = HitTest(e.Y);
+        if (r != null && r.Header) {
+            r.Collapsed = !r.Collapsed;
+            UpdateSize(); Invalidate();
+            return;
+        }
         if (r != null && r.Action.Length > 0) {
             LastAction = r.Action;
             EventHandler h = RowAction;
@@ -359,7 +408,29 @@ public class EFResultList : Panel {
                 if (y + h < 0) { y += h; continue; }
                 if (y > ClientSize.Height) break;
                 if (r.Header) {
-                    TextRenderer.DrawText(g, r.Item.ToUpperInvariant(), fHead, new Rectangle(6, y + 12, w - 12, 20),
+                    if (r == hoverRow) {
+                        using (SolidBrush hb = new SolidBrush(Color.FromArgb(246, 247, 249)))
+                        using (GraphicsPath hp = EFDraw.Round(new RectangleF(2, y + 6, w - 4, h - 8), 7)) g.FillPath(hb, hp);
+                    }
+                    int total, nf, nw;
+                    SectionCounts(r, out total, out nf, out nw);
+                    string chev = r.Collapsed ? "\u25B8" : "\u25BE";
+                    TextRenderer.DrawText(g, chev, fHead, new Rectangle(6, y + 12, 16, 20), Color.FromArgb(138, 144, 151), TextFormatFlags.Left | TextFormatFlags.SingleLine);
+                    // counts on the right
+                    int rx = w - 10;
+                    using (Font fc = new Font("Segoe UI", 8.25f, FontStyle.Bold)) {
+                        string[] txt = new string[] { nw > 0 ? nw + " to check" : "", nf > 0 ? nf + " problem" + (nf == 1 ? "" : "s") : "", r.Collapsed ? total + " item" + (total == 1 ? "" : "s") : "" };
+                        Color[] col = new Color[] { Color.FromArgb(168, 100, 0), Color.FromArgb(180, 35, 35), Color.FromArgb(138, 144, 151) };
+                        for (int k = 0; k < 3; k++) {
+                            int idx = 2 - k;
+                            if (txt[idx].Length == 0) continue;
+                            Size ts = TextRenderer.MeasureText(txt[idx], fc);
+                            rx -= ts.Width;
+                            TextRenderer.DrawText(g, txt[idx], fc, new Point(rx, y + 13), col[idx]);
+                            rx -= 8;
+                        }
+                    }
+                    TextRenderer.DrawText(g, r.Item.ToUpperInvariant(), fHead, new Rectangle(22, y + 12, Math.Max(20, rx - 28), 20),
                         Color.FromArgb(138, 144, 151), TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
                 } else {
                     int cy = y + h / 2;
@@ -421,9 +492,183 @@ public static class EFPower {
 
 // Tells Explorer to refresh the desktop and file icons
 public static class EFShell {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+    public static void SetCue(TextBox box, string text) { SendMessage(box.Handle, 0x1501, (IntPtr)1, text); }
     [DllImport("shell32.dll")]
     static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
     public static void Refresh() { SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); }
+}
+
+// Icon font: Segoe Fluent Icons (Windows 11) or Segoe MDL2 Assets (Windows 10). Null if neither.
+public static class EFIcons {
+    static string family = null;
+    static bool looked = false;
+    public static Font Get(float size) {
+        if (!looked) {
+            looked = true;
+            foreach (string name in new string[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }) {
+                using (Font f = new Font(name, 10f)) { if (f.Name == name) { family = name; break; } }
+            }
+        }
+        if (family == null) return null;
+        return new Font(family, size);
+    }
+}
+
+// Left navigation rail: icon + label per item, some pinned to the bottom
+public class EFNav : Control {
+    class Item { public string Text; public string Glyph; public bool Bottom; }
+    List<Item> items = new List<Item>();
+    int hover = -1;
+    public int SelectedIndex = 0;
+    public int ClickedIndex = -1;
+    public Color Accent = Color.FromArgb(204, 0, 0);
+    public event EventHandler ItemClicked;
+    const int ItemH = 64;
+    public EFNav() {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        BackColor = Color.White;
+    }
+    public void AddItem(string text, string glyph, bool bottom) { items.Add(new Item { Text = text, Glyph = glyph, Bottom = bottom }); Invalidate(); }
+    public void SelectItem(int i) { SelectedIndex = i; Invalidate(); }
+    Rectangle ItemRect(int i) {
+        int top = 0, bottom = 0;
+        for (int k = 0; k < items.Count; k++) {
+            if (items[k].Bottom) {
+                if (k == i) { int below = 0; for (int j = k + 1; j < items.Count; j++) if (items[j].Bottom) below++; return new Rectangle(0, Height - 10 - (below + 1) * ItemH, Width, ItemH); }
+                bottom++;
+            } else {
+                if (k == i) return new Rectangle(0, 10 + top * ItemH, Width, ItemH);
+                top++;
+            }
+        }
+        return Rectangle.Empty;
+    }
+    int HitTest(Point p) { for (int i = 0; i < items.Count; i++) if (ItemRect(i).Contains(p)) return i; return -1; }
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        int h = HitTest(e.Location);
+        if (h != hover) { hover = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = -1; Invalidate(); }
+    protected override void OnMouseClick(MouseEventArgs e) {
+        base.OnMouseClick(e);
+        int h = HitTest(e.Location);
+        if (h < 0) return;
+        ClickedIndex = h;
+        EventHandler ev = ItemClicked;
+        if (ev != null) ev(this, EventArgs.Empty);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        g.Clear(BackColor);
+        EFDraw.Smooth(g);
+        using (Pen line = new Pen(Color.FromArgb(230, 232, 235))) g.DrawLine(line, Width - 1, 0, Width - 1, Height);
+        Font icon = EFIcons.Get(15f);
+        using (Font f = new Font("Segoe UI", 8.75f))
+        using (Font fb = new Font("Segoe UI", 8.75f, FontStyle.Bold)) {
+            for (int i = 0; i < items.Count; i++) {
+                Rectangle r = ItemRect(i);
+                bool sel = i == SelectedIndex;
+                if (sel || i == hover) {
+                    Color fill = sel ? Color.FromArgb(253, 241, 241) : Color.FromArgb(246, 247, 249);
+                    using (GraphicsPath p = EFDraw.Round(new RectangleF(8, r.Y + 4, Width - 17, r.Height - 8), 10))
+                    using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, p);
+                }
+                if (sel) using (SolidBrush ab = new SolidBrush(Accent)) g.FillRectangle(ab, 0, r.Y + 16, 3, r.Height - 32);
+                Color c = sel ? Accent : Color.FromArgb(91, 97, 104);
+                int textY = r.Y + 22;
+                if (icon != null && !string.IsNullOrEmpty(items[i].Glyph)) {
+                    TextRenderer.DrawText(g, items[i].Glyph, icon, new Rectangle(0, r.Y + 10, Width, 24), c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    textY = r.Y + 36;
+                }
+                TextRenderer.DrawText(g, items[i].Text, sel ? fb : f, new Rectangle(0, textY, Width, 18), c, TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            }
+        }
+        if (icon != null) icon.Dispose();
+    }
+}
+
+// Job steps across the top: Diagnose > Fix > Re-check > Report
+public class EFStepBar : Control {
+    public string[] Steps = new string[0];
+    public string[] Hints = new string[0];
+    int[] states = new int[0];   // 0 = to do, 1 = current, 2 = done
+    int hover = -1;
+    public int ClickedIndex = -1;
+    public event EventHandler StepClicked;
+    public EFStepBar() {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        Cursor = Cursors.Hand;
+    }
+    public void SetStates(int[] s) { states = s; Invalidate(); }
+    int State(int i) { return i < states.Length ? states[i] : 0; }
+    Rectangle StepRect(int i) {
+        int n = Math.Max(1, Steps.Length);
+        int w = (Width - 16) / n;
+        return new Rectangle(8 + i * w, 6, w, Height - 12);
+    }
+    int HitTest(Point p) { for (int i = 0; i < Steps.Length; i++) if (StepRect(i).Contains(p)) return i; return -1; }
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); int h = HitTest(e.Location); if (h != hover) { hover = h; Invalidate(); } }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = -1; Invalidate(); }
+    protected override void OnMouseClick(MouseEventArgs e) {
+        base.OnMouseClick(e);
+        int h = HitTest(e.Location);
+        if (h < 0) return;
+        ClickedIndex = h;
+        EventHandler ev = StepClicked;
+        if (ev != null) ev(this, EventArgs.Empty);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        g.Clear(EFDraw.ParentBack(this));
+        EFDraw.Smooth(g);
+        Color red = Color.FromArgb(204, 0, 0), green = Color.FromArgb(30, 158, 90), gray = Color.FromArgb(176, 181, 187);
+        using (Font fNum = new Font("Segoe UI", 9.5f, FontStyle.Bold))
+        using (Font fLab = new Font("Segoe UI", 10.5f, FontStyle.Bold))
+        using (Font fHint = new Font("Segoe UI", 8.5f)) {
+            for (int i = 0; i < Steps.Length; i++) {
+                Rectangle r = StepRect(i);
+                int st = State(i);
+                if (i == hover) {
+                    using (GraphicsPath p = EFDraw.Round(new RectangleF(r.X + 2, r.Y, r.Width - 22, r.Height), 9))
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(246, 247, 249))) g.FillPath(b, p);
+                }
+                int cy = r.Y + r.Height / 2;
+                RectangleF circ = new RectangleF(r.X + 12, cy - 13, 26, 26);
+                if (st == 2) {
+                    using (SolidBrush b = new SolidBrush(green)) g.FillEllipse(b, circ);
+                    using (Pen pen = new Pen(Color.White, 2.2f)) {
+                        pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                        g.DrawLines(pen, new PointF[] { new PointF(circ.X + 7.5f, cy + 0.5f), new PointF(circ.X + 11.5f, cy + 4.5f), new PointF(circ.X + 18.5f, cy - 4f) });
+                    }
+                } else if (st == 1) {
+                    using (SolidBrush halo = new SolidBrush(Color.FromArgb(40, red))) g.FillEllipse(halo, circ.X - 3, circ.Y - 3, circ.Width + 6, circ.Height + 6);
+                    using (SolidBrush b = new SolidBrush(red)) g.FillEllipse(b, circ);
+                    TextRenderer.DrawText(g, (i + 1).ToString(), fNum, Rectangle.Round(circ), Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                } else {
+                    using (Pen pen = new Pen(gray, 1.5f)) g.DrawEllipse(pen, circ);
+                    TextRenderer.DrawText(g, (i + 1).ToString(), fNum, Rectangle.Round(circ), Color.FromArgb(138, 144, 151), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                }
+                Color lab = st == 0 ? Color.FromArgb(110, 116, 123) : Color.FromArgb(34, 38, 43);
+                int tx = r.X + 48, tw = r.Width - 48 - 24;
+                string hint = i < Hints.Length ? Hints[i] : "";
+                if (hint.Length > 0) {
+                    TextRenderer.DrawText(g, Steps[i], fLab, new Rectangle(tx, cy - 19, tw, 20), lab, TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, hint, fHint, new Rectangle(tx, cy + 1, tw, 18), Color.FromArgb(122, 128, 135), TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                } else {
+                    TextRenderer.DrawText(g, Steps[i], fLab, new Rectangle(tx, r.Y, tw, r.Height), lab, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                }
+                if (i < Steps.Length - 1) {
+                    using (Pen pen = new Pen(Color.FromArgb(200, 204, 209), 1.6f)) {
+                        int ax = r.Right - 14;
+                        g.DrawLines(pen, new Point[] { new Point(ax - 4, cy - 6), new Point(ax + 2, cy), new Point(ax - 4, cy + 6) });
+                    }
+                }
+            }
+        }
+    }
 }
 '@ -ReferencedAssemblies System.Windows.Forms, System.Drawing -ErrorAction Stop
 } catch {
@@ -431,7 +676,7 @@ public static class EFShell {
     exit
 }
 
-$script:Version = '8.3'
+$script:Version = '9.0'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -512,6 +757,56 @@ function Write-Result {
 function Set-Status([string]$msg) {
     $statusLabel.Text = $msg
     [System.Windows.Forms.Application]::DoEvents()
+}
+
+# ---- Messages and questions slide in as a side panel in the main window.
+# Falls back to a normal message box when another window is open on top.
+$script:SidePanel = $null
+$script:Ask = New-Object psobject
+$script:Ask | Add-Member -MemberType ScriptMethod -Name Show -Value {
+    param($Text, $Caption = 'Electronic Fix', $Buttons = 'OK', $Icon = 'None', $DefaultButton = $null)
+    return (Show-Ask ([string]$Text) ([string]$Caption) ([string]$Buttons) ([string]$Icon))
+}
+function Show-Ask([string]$Text, [string]$Caption = 'Electronic Fix', [string]$Buttons = 'OK', [string]$Icon = 'None') {
+    if (-not $Buttons) { $Buttons = 'OK' }
+    if (-not $Icon) { $Icon = 'None' }
+    $fallback = $true
+    if ($script:SidePanel -and $form -and $form.Visible -and -not $form.IsDisposed -and -not $script:SidePanel.Visible) {
+        $fallback = $false
+        foreach ($of in @([System.Windows.Forms.Application]::OpenForms)) { if ($of -ne $form -and $of.Visible) { $fallback = $true; break } }
+    }
+    if ($fallback) { return [Windows.Forms.MessageBox]::Show($Text, $Caption, $Buttons, $Icon) }
+    return (Show-SidePanelAsk $Text $Caption $Buttons $Icon)
+}
+
+# ---- Busy state: one task bar shows what is running, with a Cancel button
+$script:BusyDepth = 0
+$script:BusyName = ''
+$script:CancelReq = $false
+$script:InCheckup = $false
+function Start-Busy([string]$Name) {
+    if ($script:BusyDepth -eq 0) {
+        $script:CancelReq = $false
+        $script:BusyName = $Name
+        if ($cancelBtn) { $cancelBtn.Enabled = $true; $cancelBtn.Text = 'Cancel' }
+        if ($taskName) { $taskName.Text = "Running: $Name"; & $layoutTask }
+    }
+    $script:BusyDepth++
+}
+function End-Busy {
+    $script:BusyDepth = [math]::Max(0, $script:BusyDepth - 1)
+    if ($script:BusyDepth -eq 0) {
+        $script:BusyName = ''
+        if ($cancelBtn) { $cancelBtn.Enabled = $false; $cancelBtn.Text = 'Cancel' }
+        if ($progress) { $progress.Busy = $false }
+        if ($taskName) { $taskName.Text = ''; & $layoutTask }
+        if ($form) { $form.Cursor = [System.Windows.Forms.Cursors]::Default }
+    }
+}
+function Test-Cancelled { return [bool]$script:CancelReq }
+function Stop-ProcessTree($P) {
+    try { Start-Process taskkill.exe -ArgumentList "/T /F /PID $($P.Id)" -WindowStyle Hidden -Wait } catch {}
+    try { if (-not $P.HasExited) { $P.Kill() } } catch {}
 }
 
 function Set-Metric([string]$Name, $Value, [string]$Better) {
@@ -1101,7 +1396,7 @@ function Add-HwResult([string]$Name, [string]$Detail) {
     $msg = "Did the $Name test pass?"
     if ($Detail) { $msg += "`r`n`r`n$Detail" }
     $msg += "`r`n`r`nYes = Pass     No = Fail     Cancel = Skip"
-    $r = [System.Windows.Forms.MessageBox]::Show($msg, "Electronic Fix - $Name", 'YesNoCancel', 'Question')
+    $r = $script:Ask.Show($msg, "Electronic Fix - $Name", 'YesNoCancel', 'Question')
     if ("$r" -eq 'Cancel') { return }
     $status = 'PASS'; $note = ''
     if ("$r" -eq 'No') {
@@ -1262,7 +1557,7 @@ function Show-CameraTest {
     $detail = 'No camera detected by Windows'
     if ($cams.Count -gt 0) { $detail = 'Camera: ' + (($cams | ForEach-Object { $_.Name }) -join ', ') }
     try { Start-Process 'microsoft.windows.camera:' -ErrorAction Stop } catch {}
-    [void][System.Windows.Forms.MessageBox]::Show("The Windows Camera app is opening.`r`n`r`nCheck the picture is clear, then close the Camera app and click OK.`r`n`r`n$detail", 'Webcam Test')
+    [void]$script:Ask.Show("The Windows Camera app is opening.`r`n`r`nCheck the picture is clear, then close the Camera app and click OK.`r`n`r`n$detail", 'Webcam Test')
     Add-HwResult 'Webcam' $detail
 }
 
@@ -1271,7 +1566,7 @@ function Show-MicTest {
     $detail = ''
     if ($mics.Count -gt 0) { $detail = 'Mic: ' + (($mics | ForEach-Object { $_.Name }) -join ', ') }
     try { Start-Process 'ms-settings:sound' -ErrorAction Stop } catch {}
-    [void][System.Windows.Forms.MessageBox]::Show("Sound settings are opening.`r`n`r`nUnder Input, pick the microphone and talk - the volume bar should move (or use 'Test your microphone').`r`n`r`nClick OK when done.", 'Microphone Test')
+    [void]$script:Ask.Show("Sound settings are opening.`r`n`r`nUnder Input, pick the microphone and talk - the volume bar should move (or use 'Test your microphone').`r`n`r`nClick OK when done.", 'Microphone Test')
     Add-HwResult 'Microphone' $detail
 }
 
@@ -1600,6 +1895,7 @@ function Add-FixEntry([string]$Status, [string]$Text, [string]$Action = '') {
     [void]$script:FixLog.Add([pscustomobject]@{ Status = $Status; Text = $Text; Action = $Action })
     if ($script:LastHead -ne 'Work Performed') { Write-Line HEAD 'Work Performed' }
     Write-Line $Status $Text $Action
+    if ($Status -eq 'FIX' -and $script:StepDone) { $script:StepDone[1] = $true; Update-Steps }
 }
 
 function Join-Short([string[]]$Names, [int]$Max = 8) {
@@ -1662,7 +1958,7 @@ function Set-StartupEnabled($Item, [bool]$Enabled) {
 
 function Show-StartupManager {
     $all = @(Get-StartupItems)
-    if ($all.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No startup programs found.', 'Startup apps'); return }
+    if ($all.Count -eq 0) { [void]$script:Ask.Show('No startup programs found.', 'Startup apps'); return }
     $keep = 'SecurityHealth|Windows Defender|Realtek|RtkAud|Waves|Dolby|Synaptics|SynTP|ETD|ELAN|igfx|Logitech|Bluetooth'
     $items = foreach ($s in $all) {
         $cmd = $s.Command
@@ -1778,7 +2074,7 @@ function Show-Tweaks {
     if ($restored.Count -gt 0) { $parts += "turned back on: $(Join-Short $restored 20)" }
     Add-FixEntry FIX ("Ads, tips and pop-ups - " + ($parts -join '; '))
     if ($problems -gt 0) { Add-FixEntry WARN "$problems setting(s) were blocked by Windows (some Windows 11 builds lock the widgets switch)" }
-    $r = [System.Windows.Forms.MessageBox]::Show('Restart Windows Explorer now so the taskbar and Start menu changes show? (The taskbar will blink for a second.)', 'Ads, tips and pop-ups', 'YesNo')
+    $r = $script:Ask.Show('Restart Windows Explorer now so the taskbar and Start menu changes show? (The taskbar will blink for a second.)', 'Ads, tips and pop-ups', 'YesNo')
     if ("$r" -eq 'Yes') {
         Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
@@ -1864,7 +2160,7 @@ function Show-Uninstaller {
     $chosen = @()
     for ($i = 0; $i -lt $sorted.Count; $i++) { if ($sel[$i]) { $chosen += $sorted[$i] } }
     if ($chosen.Count -eq 0) { Set-Status 'Remove programs: nothing selected.'; return }
-    $r = [System.Windows.Forms.MessageBox]::Show("Uninstall $($chosen.Count) program(s)?`r`n`r`nEach program's own uninstaller opens one at a time - click through it, then click OK here.", 'Remove programs', 'YesNo', 'Warning')
+    $r = $script:Ask.Show("Uninstall $($chosen.Count) program(s)?`r`n`r`nEach program's own uninstaller opens one at a time - click through it, then click OK here.", 'Remove programs', 'YesNo', 'Warning')
     if ("$r" -ne 'Yes') { return }
 
     $removed = @(); $left = @()
@@ -1879,7 +2175,7 @@ function Show-Uninstaller {
         if ($cmd -match '(?i)msiexec') { $cmd = $cmd -replace '(?i)/I\{', '/X{' }
         try { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden -ErrorAction Stop }
         catch { $left += $c.Text; continue }
-        [void][System.Windows.Forms.MessageBox]::Show("Finish the uninstall window for:`r`n`r`n$($c.Text)`r`n`r`nthen click OK.", 'Remove programs')
+        [void]$script:Ask.Show("Finish the uninstall window for:`r`n`r`n$($c.Text)`r`n`r`nthen click OK.", 'Remove programs')
         $still = @(Get-InstalledApps | Where-Object { $_.DisplayName -eq $c.Text })
         if ($still.Count -eq 0) { $removed += $c.Text } else { $left += $c.Text }
     }
@@ -1916,7 +2212,10 @@ function Invoke-Hidden([string]$Exe, [string]$Arguments) {
     $tmp = [System.IO.Path]::GetTempFileName()
     $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $tmp
     $null = $p.Handle
-    while (-not $p.HasExited) { Start-Sleep -Milliseconds 300; [System.Windows.Forms.Application]::DoEvents() }
+    while (-not $p.HasExited) {
+        Start-Sleep -Milliseconds 300; [System.Windows.Forms.Application]::DoEvents()
+        if ($script:CancelReq) { Stop-ProcessTree $p; Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw 'Cancelled by the technician' }
+    }
     $o = ''
     try { $o = Get-Content -LiteralPath $tmp -Raw -ErrorAction Stop } catch {}
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
@@ -1931,10 +2230,15 @@ function Start-HiddenPowerShell([string]$Code, [switch]$Visible) {
 
 function Wait-Process2($P, [string]$Label) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    while (-not $P.HasExited) {
-        Start-Sleep -Milliseconds 400
-        Set-Status ("{0} {1:mm\:ss}" -f $Label, $sw.Elapsed)
-    }
+    $moving = ($progress -and -not $script:InCheckup)
+    if ($moving) { $progress.Busy = $true }
+    try {
+        while (-not $P.HasExited) {
+            Start-Sleep -Milliseconds 400
+            Set-Status ("{0} {1:mm\:ss}" -f $Label, $sw.Elapsed)
+            if ($script:CancelReq) { Stop-ProcessTree $P; throw 'Cancelled by the technician' }
+        }
+    } finally { if ($moving) { $progress.Busy = $false } }
 }
 
 function Get-CpuTemp {
@@ -2257,7 +2561,7 @@ function Show-Backup {
     $cbUser.Add_SelectedIndexChanged($load)
     $bClose.Add_Click({ $f.Close() })
     $bGo.Add_Click({
-        if ($cbDest.SelectedIndex -lt 0) { [void][System.Windows.Forms.MessageBox]::Show('Pick where to save the backup.', 'Backup'); return }
+        if ($cbDest.SelectedIndex -lt 0) { [void]$script:Ask.Show('Pick where to save the backup.', 'Backup'); return }
         $destRoot = ([string]$cbDest.SelectedItem -split '  ')[0]
         $user = [string]$cbUser.SelectedItem
         $prof = Join-Path "$env:SystemDrive\Users" $user
@@ -2367,7 +2671,7 @@ function Show-Restore {
     if (Test-Path -LiteralPath (Join-Path $src 'WiFi')) { $parts += [pscustomobject]@{ Text = 'Wi-Fi networks and passwords'; Detail = ''; Checked = $true; Kind = 'wifi'; From = (Join-Path $src 'WiFi'); Name = 'Wi-Fi' } }
     if (Test-Path -LiteralPath (Join-Path $src 'Drivers')) { $parts += [pscustomobject]@{ Text = 'Drivers (only on the SAME computer model)'; Detail = ''; Checked = $false; Kind = 'drivers'; From = (Join-Path $src 'Drivers'); Name = 'drivers' } }
     if (Test-Path -LiteralPath (Join-Path $src 'Bookmarks')) { $parts += [pscustomobject]@{ Text = 'Chrome / Edge bookmarks (close browsers; replaces current bookmarks)'; Detail = ''; Checked = $false; Kind = 'bookmarks'; From = (Join-Path $src 'Bookmarks'); Name = 'bookmarks' } }
-    if ($parts.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('That folder does not look like an Electronic Fix backup.', 'Restore'); return }
+    if ($parts.Count -eq 0) { [void]$script:Ask.Show('That folder does not look like an Electronic Fix backup.', 'Restore'); return }
     $sel = Show-Checklist -Title 'Restore from backup' -Columns 'Restore', 'Size' -ApplyText 'Restore selected' -Items $parts `
         -Intro "Restores into the Windows account that is signed in now ($env:USERNAME). Existing newer files are not overwritten.`r`nFirefox bookmarks: copy the places.sqlite file by hand if needed."
     if ($null -eq $sel) { return }
@@ -2455,69 +2759,49 @@ function Write-BrowserExtensions {
     }
 }
 
-function Show-MalwareScan {
+function Show-MalwareScan { Select-Page 'Malware' }
+
+function Test-DefenderActive {
     try { $mp = Get-MpComputerStatus -ErrorAction Stop } catch { $mp = $null }
-    if (-not $mp -or -not $mp.AntivirusEnabled) {
-        $r0 = [System.Windows.Forms.MessageBox]::Show("Microsoft Defender is not the active antivirus on this PC.`r`n`r`nRun Microsoft Safety Scanner instead (works alongside any antivirus)?", 'Malware scan', 'YesNo')
+    return [bool]($mp -and $mp.AntivirusEnabled)
+}
+
+function Invoke-DefenderQuickScan {
+    if (-not (Test-DefenderActive)) {
+        $r0 = $script:Ask.Show("Microsoft Defender is not the active antivirus on this PC.`r`n`r`nRun Microsoft Safety Scanner instead (works alongside any antivirus)?", 'Malware scan', 'YesNo')
         if ("$r0" -eq 'Yes') { Invoke-SafetyScanner }
         return
     }
-    $f = New-Object System.Windows.Forms.Form
-    $f.Text = 'Electronic Fix - Malware scan'
-    $f.Size = New-Object System.Drawing.Size(460, 456)
-    $f.StartPosition = 'CenterScreen'
-    $f.BackColor = [System.Drawing.Color]::White
-    $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
-    $state = @{ Choice = '' }
-    $mk = {
-        param($text, $y, $choice)
-        $b = New-Object System.Windows.Forms.Button
-        $b.Text = $text; $b.TextAlign = 'MiddleLeft'
-        $b.Size = New-Object System.Drawing.Size(410, 44); $b.Location = New-Object System.Drawing.Point(14, $y)
-        $b.Add_Click({ $state.Choice = $this.Tag; $f.Close() }.GetNewClosure())
-        $b.Tag = $choice
-        $f.Controls.Add($b)
+    $start = Get-Date
+    Set-Status 'Updating virus definitions...'
+    try { Update-MpSignature -ErrorAction SilentlyContinue } catch {}
+    $p = Start-HiddenPowerShell 'Start-MpScan -ScanType QuickScan'
+    Wait-Process2 $p 'Quick scan running...'
+    $threats = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge $start.AddMinutes(-1) })
+    if ($threats.Count -eq 0) { Add-FixEntry FIX 'Malware scan (Defender quick scan) - no threats found' }
+    else {
+        $names = @()
+        foreach ($t in $threats) {
+            $info = Get-MpThreat -ThreatID $t.ThreatID -ErrorAction SilentlyContinue
+            if ($info) { $names += $info.ThreatName } else { $names += "Threat $($t.ThreatID)" }
+        }
+        try { Remove-MpThreat -ErrorAction SilentlyContinue } catch {}
+        Add-FixEntry FIX ("Malware scan (Defender quick scan) - $($threats.Count) threat(s) found and removed: " + (Join-Short ($names | Select-Object -Unique) 8))
     }
-    & $mk '  Quick scan (5-15 min, results logged here)' 14 'quick'
-    & $mk '  Full scan (opens in its own window, can take hours)' 66 'full'
-    & $mk '  Offline scan (restarts the PC - for stubborn infections)' 118 'offline'
-    & $mk '  Microsoft Safety Scanner (second opinion)' 170 'safety'
-    & $mk '  Malwarebytes AdwCleaner - open official download page' 222 'adw'
-    & $mk '  RKill (BleepingComputer) - open official download page' 274 'rkill'
-    & $mk '  Cancel' 346 ''
-    [void]$f.ShowDialog()
-    switch ($state.Choice) {
-        'quick' {
-            $start = Get-Date
-            Set-Status 'Updating virus definitions...'
-            try { Update-MpSignature -ErrorAction SilentlyContinue } catch {}
-            $p = Start-HiddenPowerShell 'Start-MpScan -ScanType QuickScan'
-            Wait-Process2 $p 'Quick scan running...'
-            $threats = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge $start.AddMinutes(-1) })
-            if ($threats.Count -eq 0) { Add-FixEntry FIX 'Malware scan (Defender quick scan) - no threats found' }
-            else {
-                $names = @()
-                foreach ($t in $threats) {
-                    $info = Get-MpThreat -ThreatID $t.ThreatID -ErrorAction SilentlyContinue
-                    if ($info) { $names += $info.ThreatName } else { $names += "Threat $($t.ThreatID)" }
-                }
-                try { Remove-MpThreat -ErrorAction SilentlyContinue } catch {}
-                Add-FixEntry FIX ("Malware scan (Defender quick scan) - $($threats.Count) threat(s) found and removed: " + (Join-Short ($names | Select-Object -Unique) 8))
-            }
-            Set-Status 'Quick scan finished.'
-        }
-        'full' {
-            [void](Start-HiddenPowerShell "Write-Host 'Electronic Fix - Microsoft Defender FULL scan. Leave this window open.' -ForegroundColor Red; Update-MpSignature; Start-MpScan -ScanType FullScan; Write-Host 'Finished. Threats found:'; Get-MpThreat | Format-Table ThreatName, IsActive -AutoSize" -Visible)
-            Add-FixEntry FIX 'Malware scan - Defender full scan started in a separate window'
-        }
-        'offline' {
-            $r = [System.Windows.Forms.MessageBox]::Show("The PC will restart within a minute and scan for about 15 minutes before Windows loads.`r`n`r`nSave the reports first! Continue?", 'Offline scan', 'YesNo', 'Warning')
-            if ("$r" -eq 'Yes') { Add-FixEntry FIX 'Malware scan - Defender offline scan scheduled (PC restarts)'; Start-MpWDOScan }
-        }
-        'safety' { Invoke-SafetyScanner }
-        'adw'    { Open-AdwCleanerPage }
-        'rkill'  { Open-RKillPage }
-    }
+    Set-Status 'Quick scan finished.'
+
+}
+
+function Start-DefenderFullScan {
+    if (-not (Test-DefenderActive)) { [void]$script:Ask.Show('Microsoft Defender is not the active antivirus on this PC.', 'Malware scan'); return }
+    [void](Start-HiddenPowerShell "Write-Host 'Electronic Fix - Microsoft Defender FULL scan. Leave this window open.' -ForegroundColor Red; Update-MpSignature; Start-MpScan -ScanType FullScan; Write-Host 'Finished. Threats found:'; Get-MpThreat | Format-Table ThreatName, IsActive -AutoSize" -Visible)
+    Add-FixEntry FIX 'Malware scan - Defender full scan started in a separate window'
+}
+
+function Start-DefenderOfflineScan {
+    if (-not (Test-DefenderActive)) { [void]$script:Ask.Show('Microsoft Defender is not the active antivirus on this PC.', 'Malware scan'); return }
+    $r = $script:Ask.Show("The PC will restart within a minute and scan for about 15 minutes before Windows loads.`r`n`r`nSave the reports first! Continue?", 'Offline scan', 'YesNo', 'Warning')
+    if ("$r" -eq 'Yes') { Add-FixEntry FIX 'Malware scan - Defender offline scan scheduled (PC restarts)'; Start-MpWDOScan }
 }
 
 # RKill is BleepingComputer's software. Its terms forbid bundling it with or having it
@@ -2527,7 +2811,7 @@ function Open-RKillPage {
         "It is made by BleepingComputer, not Electronic Fix, and is used under BleepingComputer's own terms. " +
         "This tool only opens the official download page - download it and run it yourself.`r`n`r`n" +
         "Open the official RKill page now?"
-    $r = [System.Windows.Forms.MessageBox]::Show($msg, 'RKill', 'YesNo', 'Information')
+    $r = $script:Ask.Show($msg, 'RKill', 'YesNo', 'Information')
     if ("$r" -ne 'Yes') { return }
     Start-Process 'https://www.bleepingcomputer.com/download/rkill/'
     Add-FixEntry INFO 'RKill - official download page opened (run separately by the tech)'
@@ -2540,7 +2824,7 @@ function Open-AdwCleanerPage {
         "It is made by Malwarebytes, not Electronic Fix, and is used under Malwarebytes' own license agreement. " +
         "This tool only opens the official download page - download it and run it yourself, then review what it finds before cleaning.`r`n`r`n" +
         "Open the official Malwarebytes AdwCleaner page now?"
-    $r = [System.Windows.Forms.MessageBox]::Show($msg, 'Malwarebytes AdwCleaner', 'YesNo', 'Information')
+    $r = $script:Ask.Show($msg, 'Malwarebytes AdwCleaner', 'YesNo', 'Information')
     if ("$r" -ne 'Yes') { return }
     Start-Process 'https://www.malwarebytes.com/adwcleaner'
     Add-FixEntry INFO 'Malwarebytes AdwCleaner - official download page opened (run separately by the tech)'
@@ -2552,9 +2836,9 @@ function Invoke-BrowserReset {
     $opened = @()
     if ($chrome) { Start-Process $chrome 'chrome://settings/resetProfileSettings'; $opened += 'Chrome' }
     if ($edge) { Start-Process $edge 'edge://settings/resetProfileSettings'; $opened += 'Edge' }
-    if ($opened.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Chrome and Edge were not found.', 'Reset browsers'); return }
-    [void][System.Windows.Forms.MessageBox]::Show("The reset page is open in: $($opened -join ', ').`r`n`r`nClick 'Reset settings' in each. This removes hijacked home pages, search engines and extensions but keeps bookmarks, history and passwords.`r`n`r`nClick OK here when done.", 'Reset browsers')
-    $r = [System.Windows.Forms.MessageBox]::Show('Did you reset them?', 'Reset browsers', 'YesNo')
+    if ($opened.Count -eq 0) { [void]$script:Ask.Show('Chrome and Edge were not found.', 'Reset browsers'); return }
+    [void]$script:Ask.Show("The reset page is open in: $($opened -join ', ').`r`n`r`nClick 'Reset settings' in each. This removes hijacked home pages, search engines and extensions but keeps bookmarks, history and passwords.`r`n`r`nClick OK here when done.", 'Reset browsers')
+    $r = $script:Ask.Show('Did you reset them?', 'Reset browsers', 'YesNo')
     if ("$r" -eq 'Yes') { Add-FixEntry FIX ("Browser settings reset - " + ($opened -join ', ') + ' (home page, search engine and extensions)') }
 }
 
@@ -2633,9 +2917,9 @@ function Install-OneApp($App, [string]$Wg) {
 function Show-AppInstaller {
     $wg = Get-Winget
     if (-not (Assert-Online 'download and install apps')) { return }
-    if (-not $wg) { [void][System.Windows.Forms.MessageBox]::Show("Windows' app installer (winget) isn't on this PC.`r`nUpdate 'App Installer' from the Microsoft Store, then try again.", 'Install apps'); return }
+    if (-not $wg) { [void]$script:Ask.Show("Windows' app installer (winget) isn't on this PC.`r`nUpdate 'App Installer' from the Microsoft Store, then try again.", 'Install apps'); return }
     $apps = @($script:Settings.Apps)
-    if ($apps.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No apps listed in settings.json.', 'Install apps'); return }
+    if ($apps.Count -eq 0) { [void]$script:Ask.Show('No apps listed in settings.json.', 'Install apps'); return }
     $items = foreach ($a in $apps) { [pscustomobject]@{ Text = $a.Name; Detail = $a.Id; Checked = [bool]$a.Default } }
     $sel = Show-Checklist -Title 'Install apps' -Columns 'App', 'Package' -ApplyText 'Install selected' -Items @($items) `
         -Intro "Installs the latest version of each app using Windows' built-in installer. If that fails, it retries for this user,`r`nthen downloads straight from the publisher (Chrome, Discord, Spotify, Zoom). Edit the list in settings.json."
@@ -2659,7 +2943,7 @@ function Show-AppInstaller {
     if ($ok.Count -gt 0) { Add-FixEntry FIX ("Installed apps - " + ($ok -join ', ')) }
     foreach ($b in $bad) { Add-FixEntry WARN "Could not install: $b" }
     if ($bad.Count -gt 0) {
-        $r = [System.Windows.Forms.MessageBox]::Show("Installed: $($ok.Count)    Failed: $($bad.Count)`r`n`r`n" + ($bad -join "`r`n") + "`r`n`r`nOpen the install log to see why?", 'Install apps', 'YesNo', 'Warning')
+        $r = $script:Ask.Show("Installed: $($ok.Count)    Failed: $($bad.Count)`r`n`r`n" + ($bad -join "`r`n") + "`r`n`r`nOpen the install log to see why?", 'Install apps', 'YesNo', 'Warning')
         if ("$r" -eq 'Yes') { Start-Process notepad.exe -ArgumentList ('"' + (Join-Path (Get-ReportFolder) 'app-install-log.txt') + '"') }
     }
     Set-Status "Install apps finished: $($ok.Count) installed, $($bad.Count) failed."
@@ -2667,7 +2951,7 @@ function Show-AppInstaller {
 
 function Invoke-UpdateEverything {
     if (-not (Assert-Online 'download updates')) { return }
-    $r = [System.Windows.Forms.MessageBox]::Show("Update all installed programs and start Windows Update?`r`n`r`nProgram updates run in their own window (can take 10+ minutes). Windows Update settings will open - install everything there and restart when asked.", 'Update everything', 'YesNo')
+    $r = $script:Ask.Show("Update all installed programs and start Windows Update?`r`n`r`nProgram updates run in their own window (can take 10+ minutes). Windows Update settings will open - install everything there and restart when asked.", 'Update everything', 'YesNo')
     if ("$r" -ne 'Yes') { return }
     $wg = Get-Winget
     $parts = @()
@@ -2687,7 +2971,7 @@ function Invoke-FullService {
            "1. Create a restore point`r`n2. Cleaner (default items - browsers should be closed)`r`n3. Turn off ads, tips and pop-ups (not notifications or Game Bar)`r`n" +
            "4. Turn off common startup apps (Spotify, Steam, Discord, Teams...)`r`n5. Power plan to Balanced if on Power saver`r`n6. Flush DNS`r`n7. Add Electronic Fix support info and desktop shortcut`r`n8. Run the full checkup`r`n`r`n" +
            "Takes about 5-10 minutes."
-    $r = [System.Windows.Forms.MessageBox]::Show($msg, 'Full service', 'YesNo', 'Question')
+    $r = $script:Ask.Show($msg, 'Full service', 'YesNo', 'Question')
     if ("$r" -ne 'Yes') { return }
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
 
@@ -2735,7 +3019,7 @@ function Invoke-FullService {
     $form.Cursor = [System.Windows.Forms.Cursors]::Default
 
     foreach ($b in $boxes) { if ($b.Tag -ne 'Test-RefurbReady') { $b.Checked = ($b.Tag -ne 'Test-DiskSpeed') } }
-    $runBtn.PerformClick()
+    Invoke-Checkup
     Set-Status 'Full service done. Restart the PC to finish startup changes, then SAVE REPORTS.'
 }
 
@@ -2870,7 +3154,7 @@ function Show-GpuStressTest {
     $browser = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
                  "$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") |
                Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $browser) { [void][System.Windows.Forms.MessageBox]::Show('Microsoft Edge or Chrome is needed to run the GPU stress test.', 'GPU stress test'); return }
+    if (-not $browser) { [void]$script:Ask.Show('Microsoft Edge or Chrome is needed to run the GPU stress test.', 'GPU stress test'); return }
     $html = Join-Path $env:TEMP 'ef-gpu-stress.html'
     Set-Content -LiteralPath $html -Value $script:GpuStressHtml -Encoding UTF8
     $profileDir = Join-Path $env:TEMP 'ef-gpu-profile'
@@ -3100,7 +3384,7 @@ function Get-SupportInfoCheck {
 
 function Show-SupportInfoTool {
     if (-not $script:IsAdmin) {
-        [void][System.Windows.Forms.MessageBox]::Show("This needs Administrator rights.`r`n`r`nClose the tool and start it with Run-Checkup.bat (click Yes on the Windows prompt).", 'Electronic Fix in Windows', 'OK', 'Warning')
+        [void]$script:Ask.Show("This needs Administrator rights.`r`n`r`nClose the tool and start it with Run-Checkup.bat (click Yes on the Windows prompt).", 'Electronic Fix in Windows', 'OK', 'Warning')
         return
     }
     $i = Get-ShopInfo
@@ -3141,14 +3425,14 @@ function Show-SupportInfoTool {
     foreach ($e in $errs) { Add-FixEntry WARN "Electronic Fix in Windows - $e" }
     if ($sel[0]) {
         $msg += "If Settings is already open, close it first - it only reads this when it opens.`r`n`r`nOpen Settings > System > About now?"
-        $r = [System.Windows.Forms.MessageBox]::Show($msg, 'Electronic Fix in Windows', 'YesNo')
+        $r = $script:Ask.Show($msg, 'Electronic Fix in Windows', 'YesNo')
         if ("$r" -eq 'Yes') {
             Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 800
             Start-Process 'ms-settings:about'
         }
     } elseif ($msg) {
-        [void][System.Windows.Forms.MessageBox]::Show($msg, 'Electronic Fix in Windows')
+        [void]$script:Ask.Show($msg, 'Electronic Fix in Windows')
     }
 }
 
@@ -3203,7 +3487,7 @@ function Get-UpdateBytes([string]$Src, [string]$Name) {
 function Invoke-ToolUpdateCheck([bool]$Manual) {
     $src = ([string]$script:Settings.UpdateUrl).Trim()
     if (-not $src) {
-        if ($Manual) { [void][System.Windows.Forms.MessageBox]::Show("No update location is set yet.`r`n`r`nAdd it as UpdateUrl in Settings (a web address or a shared folder).", 'Tool updates') }
+        if ($Manual) { [void]$script:Ask.Show("No update location is set yet.`r`n`r`nAdd it as UpdateUrl in Settings (a web address or a shared folder).", 'Tool updates') }
         return
     }
     if ($src -match '^https?://' -and -not $script:Online) {
@@ -3212,17 +3496,17 @@ function Invoke-ToolUpdateCheck([bool]$Manual) {
     }
     try { $remote = (Get-UpdateText $src 'version.txt').Trim() }
     catch {
-        if ($Manual) { [void][System.Windows.Forms.MessageBox]::Show("Could not reach the update location:`r`n$src`r`n`r`n$($_.Exception.Message)", 'Tool updates') }
+        if ($Manual) { [void]$script:Ask.Show("Could not reach the update location:`r`n$src`r`n`r`n$($_.Exception.Message)", 'Tool updates') }
         return
     }
     $rv = $null
     try { $rv = [version]$remote } catch {}
-    if (-not $rv) { if ($Manual) { [void][System.Windows.Forms.MessageBox]::Show("version.txt at the update location doesn't contain a version number.", 'Tool updates') }; return }
+    if (-not $rv) { if ($Manual) { [void]$script:Ask.Show("version.txt at the update location doesn't contain a version number.", 'Tool updates') }; return }
     if ($rv -le [version]$script:Version) {
-        if ($Manual) { [void][System.Windows.Forms.MessageBox]::Show("You have the latest version (v$($script:Version)).", 'Tool updates') }
+        if ($Manual) { [void]$script:Ask.Show("You have the latest version (v$($script:Version)).", 'Tool updates') }
         return
     }
-    $r = [System.Windows.Forms.MessageBox]::Show("A new version of PC Checkup is available: v$remote (this copy is v$($script:Version)).`r`n`r`nUpdate now? The tool will restart. Your settings are kept.", 'Tool update available', 'YesNo', 'Information')
+    $r = $script:Ask.Show("A new version of PC Checkup is available: v$remote (this copy is v$($script:Version)).`r`n`r`nUpdate now? The tool will restart. Your settings are kept.", 'Tool update available', 'YesNo', 'Information')
     if ("$r" -ne 'Yes') { return }
     try {
         Set-Status "Downloading v$remote..."
@@ -3245,7 +3529,7 @@ function Invoke-ToolUpdateCheck([bool]$Manual) {
         Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$target`""
         $form.Close()
     } catch {
-        [void][System.Windows.Forms.MessageBox]::Show("Update failed: $($_.Exception.Message)`r`n`r`nThe current version is unchanged.", 'Tool update')
+        [void]$script:Ask.Show("Update failed: $($_.Exception.Message)`r`n`r`nThe current version is unchanged.", 'Tool update')
         Set-Status 'Ready.'
     }
 }
@@ -3263,7 +3547,7 @@ function Invoke-PsJob([string]$Code, [string]$Label) {
 }
 
 function Confirm-Fix([string]$Text) {
-    $r = [System.Windows.Forms.MessageBox]::Show($Text, 'Electronic Fix - Fix', 'YesNo', 'Question')
+    $r = $script:Ask.Show($Text, 'Electronic Fix - Fix', 'YesNo', 'Question')
     return ("$r" -eq 'Yes')
 }
 
@@ -3383,7 +3667,7 @@ function Invoke-WinOldCleanup {
 }
 
 function Restart-PcNow {
-    $r = [System.Windows.Forms.MessageBox]::Show("Restart this PC now?`r`n`r`nSave the reports first - the results in this window will be lost.", 'Restart', 'YesNo', 'Warning')
+    $r = $script:Ask.Show("Restart this PC now?`r`n`r`nSave the reports first - the results in this window will be lost.", 'Restart', 'YesNo', 'Warning')
     if ("$r" -eq 'Yes') { Restart-Computer -Force }
 }
 
@@ -3464,7 +3748,7 @@ function Show-WuInstaller([string]$Kind) {
             $bad = @(Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 -and $_.ConfigManagerErrorCode -ne 22 -and $_.ConfigManagerErrorCode -ne 45 })
             if ($bad.Count -gt 0) { $msg += "`r`n`r`n$($bad.Count) device(s) still need a driver - download it from the computer maker's support page (search the model and serial number). The hardware IDs are in the checkup results." }
         }
-        [void][System.Windows.Forms.MessageBox]::Show($msg, "Windows Update - $what")
+        [void]$script:Ask.Show($msg, "Windows Update - $what")
         Set-Status 'Ready.'
         return
     }
@@ -3545,11 +3829,11 @@ function Get-BsodSummary([int]$Days) {
 
 function Show-BsodExplainer {
     $s = Get-BsodSummary 90
-    if ($s.Total -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No blue screen crashes recorded in the last 90 days.', 'Blue screen explainer'); return }
+    if ($s.Total -eq 0) { [void]$script:Ask.Show('No blue screen crashes recorded in the last 90 days.', 'Blue screen explainer'); return }
     $t = "Blue screens in the last 90 days: $($s.Total)`r`n`r`n"
     foreach ($i in $s.Items) { $t += "$($i.Name) ($($i.Code)) x$($i.Count), last $($i.Last.ToString('MMM d'))`r`n   Likely cause: $($i.Cause)`r`n`r`n" }
     if ($s.Dumps -gt 0) { $t += "$($s.Dumps) crash dump file(s) in C:\Windows\Minidump - open them with WhoCrashed or WinDbg to see the exact driver." }
-    [void][System.Windows.Forms.MessageBox]::Show($t, 'Blue screen explainer')
+    [void]$script:Ask.Show($t, 'Blue screen explainer')
 }
 
 # ================================================================== REPAIRS TOOLKIT
@@ -3682,7 +3966,7 @@ function Get-SafeActionsFound {
 
 function Invoke-FixAllSafe {
     $found = @(Get-SafeActionsFound)
-    if ($found.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No safe fixes waiting. Run a checkup first, or everything safe is already fixed.', 'Fix all safe issues'); return }
+    if ($found.Count -eq 0) { [void]$script:Ask.Show('No safe fixes waiting. Run a checkup first, or everything safe is already fixed.', 'Fix all safe issues'); return }
     $list = ($found | ForEach-Object { ' - ' + $script:ActionNames[$_] }) -join "`r`n"
     if (-not (Confirm-Fix "Run these safe fixes?`r`n`r`n$list")) { return }
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
@@ -3907,7 +4191,7 @@ function Get-BatteryNow {
 }
 
 function Show-BatteryDrainTest {
-    if (-not (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)) { [void][System.Windows.Forms.MessageBox]::Show('No battery found on this PC.', 'Battery drain test'); return }
+    if (-not (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)) { [void]$script:Ask.Show('No battery found on this PC.', 'Battery drain test'); return }
     $f = New-Object System.Windows.Forms.Form
     $f.Text = 'Electronic Fix - Battery drain test'
     $f.Size = New-Object System.Drawing.Size(540, 460)
@@ -3956,7 +4240,7 @@ function Show-BatteryDrainTest {
     })
     $bStart.Add_Click({
         $b = Get-BatteryNow
-        if ($b.OnPower) { [void][System.Windows.Forms.MessageBox]::Show('Unplug the charger first, then press Start.', 'Battery drain test'); return }
+        if ($b.OnPower) { [void]$script:Ask.Show('Unplug the charger first, then press Start.', 'Battery drain test'); return }
         $state.Start = Get-Date
         $state.End = (Get-Date).AddMinutes([int]$dur.SelectedItem)
         $state.StartCap = $b.Cap; $state.StartPct = $b.Pct; $state.Watts = $null; $state.Hours = $null; $state.Samples = 0
@@ -4127,7 +4411,7 @@ function Show-PersistenceCleanup {
     $list = @(Get-PersistenceItems)
     $form.Cursor = [System.Windows.Forms.Cursors]::Default
     Set-Status 'Ready.'
-    if ($list.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Nothing suspicious found in scheduled tasks, services, startup entries, WMI or Defender exclusions.', 'Malware hiding places'); return }
+    if ($list.Count -eq 0) { [void]$script:Ask.Show('Nothing suspicious found in scheduled tasks, services, startup entries, WMI or Defender exclusions.', 'Malware hiding places'); return }
     $items = foreach ($i in $list) { [pscustomobject]@{ Text = "$($i.Kind): $($i.Name)"; Detail = $i.Detail; Checked = $true; Highlight = $true } }
     $sel = Show-Checklist -Title 'Malware hiding places' -Columns 'Item', 'Why it was flagged' -ApplyText 'Disable selected' -Items @($items) `
         -Intro "These start programs in ways malware uses. Untick anything you recognise as the customer's own software.`r`nTasks, services and startup entries are DISABLED, not deleted, so they can be turned back on."
@@ -4187,7 +4471,7 @@ $script:ExtBuiltin = 'Chrome Web Store Payments|Google Docs Offline|Edge relevan
 
 function Show-ExtensionRemover {
     $exts = @(Get-BrowserExtensions | Where-Object { $_.Name -notmatch $script:ExtBuiltin })
-    if ($exts.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No browser extensions found for this Windows account.', 'Remove browser extensions'); return }
+    if ($exts.Count -eq 0) { [void]$script:Ask.Show('No browser extensions found for this Windows account.', 'Remove browser extensions'); return }
     $items = foreach ($e in $exts) {
         $flag = ($e.Name -match $script:ExtBad)
         $d = $e.Id; if ($flag) { $d = "Looks like adware - $($e.Id)" }
@@ -4293,7 +4577,7 @@ function Show-ResetHelper {
 # ================================================================== QUICK FIXES
 function Invoke-Fix([string]$Name, [string]$Confirm, [scriptblock]$Action) {
     if ($Confirm) {
-        $r = [System.Windows.Forms.MessageBox]::Show($Confirm, "Electronic Fix - $Name", 'YesNo', 'Warning')
+        $r = $script:Ask.Show($Confirm, "Electronic Fix - $Name", 'YesNo', 'Warning')
         if ("$r" -ne 'Yes') { return }
     }
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
@@ -4599,16 +4883,18 @@ $cMuted  = [System.Drawing.Color]::FromArgb(110, 116, 123)
 $cLine   = [System.Drawing.Color]::FromArgb(225, 228, 232)
 $cSoft   = [System.Drawing.Color]::FromArgb(241, 242, 244)
 $cGreen  = [System.Drawing.Color]::FromArgb(30, 158, 90)
+$cWhite  = [System.Drawing.Color]::White
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Electronic Fix - PC Checkup v$($script:Version)"
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-$form.Size = New-Object System.Drawing.Size([int][math]::Min(1180, $wa.Width - 10), [int][math]::Min(880, $wa.Height - 10))
-$form.MinimumSize = New-Object System.Drawing.Size(1020, 660)
+$form.Size = New-Object System.Drawing.Size([int][math]::Min(1200, $wa.Width - 10), [int][math]::Min(900, $wa.Height - 10))
+$form.MinimumSize = New-Object System.Drawing.Size(1020, 680)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = $cBg
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9.75)
 $form.ForeColor = $cText
+$form.KeyPreview = $true
 
 function New-EFButton([string]$Text, [scriptblock]$Action) {
     $b = New-Object EFButton
@@ -4617,10 +4903,26 @@ function New-EFButton([string]$Text, [scriptblock]$Action) {
     if ($Action) { $b.Add_Click($Action) }
     return $b
 }
+function New-Label([string]$Text, [float]$Size = 9.75, [string]$Style = 'Regular', $Color = $null) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $Text
+    $l.UseMnemonic = $false
+    $l.AutoSize = $true
+    $l.BackColor = $cWhite
+    $l.Font = New-Object System.Drawing.Font('Segoe UI', $Size, [System.Drawing.FontStyle]$Style)
+    if ($Color) { $l.ForeColor = $Color } else { $l.ForeColor = $cText }
+    return $l
+}
+function New-Card {
+    $c = New-Object EFCard
+    $c.BackColor = $cWhite
+    $form.Controls.Add($c)
+    return $c
+}
 
 # ---------------------------------------------------------------- header
 $header = New-Object System.Windows.Forms.Panel
-$header.BackColor = [System.Drawing.Color]::White
+$header.BackColor = $cWhite
 $form.Controls.Add($header)
 $accent = New-Object System.Windows.Forms.Panel
 $accent.BackColor = $EFRed
@@ -4635,29 +4937,40 @@ if ($script:LogoPath) {
     $header.Controls.Add($logoBox)
     $titleX = 214
 } else {
-    $logoText = New-Object System.Windows.Forms.Label
-    $logoText.Text = 'ELECTRONIC FIX'
-    $logoText.ForeColor = $EFRed
-    $logoText.Font = New-Object System.Drawing.Font('Segoe UI', 17, [System.Drawing.FontStyle]::Bold)
-    $logoText.AutoSize = $true
+    $logoText = New-Label 'ELECTRONIC FIX' 17 'Bold' $EFRed
     $logoText.Location = New-Object System.Drawing.Point(20, 18)
     $header.Controls.Add($logoText)
     $titleX = 232
 }
-$titleLbl = New-Object System.Windows.Forms.Label
-$titleLbl.Text = 'PC Checkup'
-$titleLbl.ForeColor = [System.Drawing.Color]::FromArgb(58, 63, 69)
-$titleLbl.Font = New-Object System.Drawing.Font('Segoe UI', 15)
-$titleLbl.AutoSize = $true
+$titleLbl = New-Label 'PC Checkup' 15 'Regular' ([System.Drawing.Color]::FromArgb(58, 63, 69))
 $titleLbl.Location = New-Object System.Drawing.Point($titleX, 22)
 $header.Controls.Add($titleLbl)
 
-$monLabel = New-Object System.Windows.Forms.Label
-$monLabel.Text = ''
-$monLabel.TextAlign = 'MiddleRight'
-$monLabel.ForeColor = $cMuted
-$monLabel.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
-$header.Controls.Add($monLabel)
+# search box (Ctrl+K)
+$searchCard = New-Object EFCard
+$searchCard.FillColor = $cSoft
+$searchCard.BorderColor = $cSoft
+$searchCard.BackColor = $cSoft
+$searchCard.Radius = 9
+$header.Controls.Add($searchCard)
+$searchIcon = New-Object System.Windows.Forms.Label
+$searchIcon.BackColor = $cSoft
+$searchIcon.ForeColor = $cMuted
+$searchIcon.TextAlign = 'MiddleCenter'
+$iconFont = [EFIcons]::Get(11)
+if ($iconFont) { $searchIcon.Font = $iconFont; $searchIcon.Text = [string][char]0xE721 } else { $searchIcon.Text = '' }
+$searchCard.Controls.Add($searchIcon)
+$searchBox = New-Object System.Windows.Forms.TextBox
+$searchBox.BorderStyle = 'None'
+$searchBox.BackColor = $cSoft
+$searchBox.Font = New-Object System.Drawing.Font('Segoe UI', 10.5)
+$searchCard.Controls.Add($searchBox)
+$searchList = New-Object System.Windows.Forms.ListBox
+$searchList.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+$searchList.BorderStyle = 'FixedSingle'
+$searchList.IntegralHeight = $true
+$searchList.Visible = $false
+$form.Controls.Add($searchList)
 
 $netDot = New-Object EFStatusDot
 $netDot.Font = New-Object System.Drawing.Font('Segoe UI', 9.75, [System.Drawing.FontStyle]::Bold)
@@ -4672,43 +4985,253 @@ $layoutHeader = {
     $w = $form.ClientSize.Width
     $header.SetBounds(0, 0, $w, 76)
     $accent.SetBounds(0, 73, $w, 3)
-    $netDot.SetBounds($w - 24 - 300, 25, 300, 26)
-    $monLabel.SetBounds($w - 24 - 300 - 16 - 320, 25, 320, 26)
+    $netDot.SetBounds($w - 24 - 250, 24, 250, 26)
+    $sx = $titleLbl.Right + 36
+    $sw = [int][math]::Min(420, $netDot.Left - 24 - $sx)
+    $searchCard.SetBounds($sx, 19, [math]::Max(200, $sw), 36)
+    $searchIcon.SetBounds(8, 6, 22, 24)
+    $searchBox.SetBounds(34, 8, $searchCard.Width - 44, 22)
+}
+
+# ---------------------------------------------------------------- left navigation
+$nav = New-Object EFNav
+$nav.Font = $form.Font
+$nav.Accent = $EFRed
+$script:NavPages = @('Check', 'Fix', 'Hardware', 'Tools', 'Settings')
+$nav.AddItem('Check', [string][char]0xE9D9, $false)
+$nav.AddItem('Fix', [string][char]0xE90F, $false)
+$nav.AddItem('Hardware', [string][char]0xE7F8, $false)
+$nav.AddItem('Tools', [string][char]0xE71D, $false)
+$nav.AddItem('Settings', [string][char]0xE713, $true)
+$form.Controls.Add($nav)
+
+# ---------------------------------------------------------------- step bar
+$stepCard = New-Card
+$stepBar = New-Object EFStepBar
+$stepBar.Font = $form.Font
+$stepBar.Steps = [string[]]@('Diagnose', 'Fix', 'Re-check', 'Report')
+$stepBar.Hints = [string[]]@('Run the checkup', 'Repairs and clean-up', 'Run it again: before / after', 'Save customer + tech reports')
+$stepCard.Controls.Add($stepBar)
+$script:StepDone = @($false, $false, $false, $false)
+function Update-Steps {
+    $st = @(0, 0, 0, 0)
+    $cur = -1
+    for ($i = 0; $i -lt 4; $i++) {
+        if ($script:StepDone[$i]) { $st[$i] = 2 } elseif ($cur -lt 0) { $cur = $i; $st[$i] = 1 }
+    }
+    $stepBar.SetStates([int[]]$st)
 }
 
 # ---------------------------------------------------------------- cards
-$leftCard = New-Object EFCard
-$form.Controls.Add($leftCard)
-$rightCard = New-Object EFCard
-$form.Controls.Add($rightCard)
+$leftCard = New-Card
+$rightCard = New-Card
+$pageTitle = New-Label '' 14 'Bold'
+$leftCard.Controls.Add($pageTitle)
+$pageSub = New-Label '' 9 'Regular' $cMuted
+$leftCard.Controls.Add($pageSub)
 
-# segment control (Tests / Hardware / Fixes)
-$seg = New-Object EFCard
-$seg.FillColor = $cSoft
-$seg.BorderColor = $cSoft
-$seg.Radius = 9
-$leftCard.Controls.Add($seg)
-$segButtons = @()
-foreach ($name in 'Tests', 'Hardware', 'Fixes') {
-    $b = New-EFButton $name $null
-    $b.FillColor = $cSoft
-    $b.HoverColor = [System.Drawing.Color]::FromArgb(232, 234, 237)
-    $b.TextColor = [System.Drawing.Color]::FromArgb(91, 97, 104)
-    $b.Radius = 7
-    $b.Tag = $name
-    $seg.Controls.Add($b)
-    $segButtons += $b
+function New-Page {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.BackColor = $cWhite
+    $p.AutoScroll = $true
+    $p.Visible = $false
+    $leftCard.Controls.Add($p)
+    return $p
+}
+$script:Pages = [ordered]@{}
+foreach ($pn in 'Check', 'Fix', 'Hardware', 'Tools', 'Malware', 'Settings') { $script:Pages[$pn] = New-Page }
+$tabCheck = $script:Pages['Check']
+
+function New-Caption($Parent, [string]$Text, [int]$Y) {
+    $l = New-Label $Text.ToUpper() 8.25 'Bold' ([System.Drawing.Color]::FromArgb(138, 144, 151))
+    $l.Location = New-Object System.Drawing.Point(4, $Y)
+    $Parent.Controls.Add($l)
+    return $l
 }
 
-# visit mode (Check-in / Pickup / Refurb). Hidden radio buttons keep the existing logic working.
+# ---------------------------------------------------------------- actions (one list for buttons, pins and search)
+$script:ActionMap = [ordered]@{}
+$script:ActionKeys = @{}
+function Register-Action([string]$Name, [scriptblock]$Action, [string]$Keys = '') {
+    $script:ActionMap[$Name] = $Action
+    $script:ActionKeys[$Name] = $Keys
+}
+
+$hwList = @(
+    ,@('Keyboard test', { Show-KeyboardTest }, 'keys typing')
+    ,@('Screen / dead pixel test', { Show-ScreenTest }, 'display lcd monitor pixels')
+    ,@('Webcam and microphone test', { Show-CamMicTest }, 'camera webcam mic microphone audio')
+    ,@('Speaker test (left / right)', { Show-SpeakerTest }, 'sound audio speakers')
+    ,@('USB port test', { Show-UsbTest }, 'usb ports')
+    ,@('Touchpad / touchscreen test', { Show-TouchTest }, 'mouse touchpad trackpad touch')
+    ,@('GPU stress test (graphics card)', { Show-GpuStressTest }, 'video gpu graphics')
+    ,@('Battery drain test (laptops)', { try { Show-BatteryDrainTest } catch { [EFPower]::KeepAwake($false); throw } }, 'battery laptop')
+    ,@('Stress test (CPU at 100% + temps)', { Show-StressTest }, 'cpu heat overheating fan temperature')
+)
+foreach ($h in $hwList) { Register-Action $h[0] $h[1] $h[2] }
+
+$script:FixSections = [ordered]@{
+    'Start here'         = @('FULL SERVICE (one click)', 'Create restore point', 'Fix all safe issues (from the checkup)')
+    'Speed & clean-up'   = @('Startup apps...', 'Cleaner (temp files, browser cache)...', 'Remove programs / bloatware...', 'Turn off ads, tips and pop-ups...', 'Power plan: Balanced')
+    'Malware & browsers' = @('Malware cleanup...', 'Malware hiding places...', 'Remove browser extensions...', 'Reset browsers (hijacked search)')
+    'Windows repair'     = @('Install Windows updates', 'Find and install missing drivers', 'Windows repairs (clock, printing, sound...)', 'System file repair (DISM + SFC)', 'Drive repair (errors, optimize, old Windows)', 'Fix Windows Update', 'Explain blue screen crashes')
+    'Network'            = @('Network troubleshooter', 'Flush DNS', 'Reset network')
+}
+$script:ToolSections = [ordered]@{
+    'Customer data' = @('Back up customer data...', 'Restore from backup...')
+    'Software'      = @('Install apps...', 'Update everything')
+    'Windows'       = @('Reset or reinstall Windows...', 'Memory test (restarts PC)', 'Add Electronic Fix to Windows...')
+    'This tool'     = @('Check for tool updates', 'Settings (prices, apps, shop info)')
+}
+
+Register-Action 'FULL SERVICE (one click)' { Invoke-FullService } 'everything one click full service tune up'
+Register-Action 'Create restore point' $FixRestorePoint 'restore point backup undo'
+Register-Action 'Fix all safe issues (from the checkup)' { Invoke-FixAllSafe } 'fix all safe'
+Register-Action 'Startup apps...' { Show-StartupManager } 'slow boot startup'
+Register-Action 'Cleaner (temp files, browser cache)...' { Show-Cleaner } 'junk temp space disk clean cache'
+Register-Action 'Remove programs / bloatware...' { Show-Uninstaller } 'uninstall bloat programs remove'
+Register-Action 'Turn off ads, tips and pop-ups...' { Show-Tweaks } 'ads tips popups notifications'
+Register-Action 'Power plan: Balanced' $FixPower 'power plan balanced'
+Register-Action 'Malware cleanup...' { Select-Page 'Malware' } 'virus malware adware rkill adwcleaner defender safety scanner'
+Register-Action 'Malware hiding places...' { Show-PersistenceCleanup } 'malware persistence scheduled tasks run keys'
+Register-Action 'Remove browser extensions...' { Show-ExtensionRemover } 'browser extensions chrome edge addons'
+Register-Action 'Reset browsers (hijacked search)' { Invoke-BrowserReset } 'browser hijack search homepage chrome edge'
+Register-Action 'Install Windows updates' { Show-WuInstaller 'Software' } 'windows update patch'
+Register-Action 'Find and install missing drivers' { Show-WuInstaller 'Driver' } 'driver missing device'
+Register-Action 'Windows repairs (clock, printing, sound...)' { Show-RepairsToolkit } 'clock time printer printing sound audio search start menu'
+Register-Action 'System file repair (DISM + SFC)' $FixSfc 'sfc dism corrupt system files'
+Register-Action 'Drive repair (errors, optimize, old Windows)' { Show-DriveRepair } 'chkdsk disk drive errors optimize windows.old'
+Register-Action 'Fix Windows Update' $FixWindowsUpdate 'windows update broken stuck'
+Register-Action 'Explain blue screen crashes' { Show-BsodExplainer } 'bsod crash blue screen'
+Register-Action 'Network troubleshooter' { Invoke-NetTroubleshooter } 'internet wifi wi-fi no connection dns'
+Register-Action 'Flush DNS' $FixDns 'dns internet'
+Register-Action 'Reset network' $FixNetwork 'internet winsock tcp ip'
+Register-Action 'Back up customer data...' { Show-Backup } 'backup data transfer files'
+Register-Action 'Restore from backup...' { Show-Restore } 'restore data transfer files'
+Register-Action 'Install apps...' { Show-AppInstaller } 'install chrome apps programs winget'
+Register-Action 'Update everything' { Invoke-UpdateEverything } 'update apps programs winget'
+Register-Action 'Reset or reinstall Windows...' { Show-ResetHelper } 'reinstall reset fresh windows'
+Register-Action 'Memory test (restarts PC)' $FixMemTest 'ram memory test'
+Register-Action 'Add Electronic Fix to Windows...' { Show-SupportInfoTool } 'support info shortcut oem about branding'
+Register-Action 'Check for tool updates' { Invoke-ToolUpdateCheck $true } 'update tool version'
+Register-Action 'Settings (prices, apps, shop info)' { Select-Page 'Settings' } 'settings prices shop phone hours apps'
+# malware cleanup steps
+Register-Action 'Open RKill page' { Open-RKillPage } 'rkill bleepingcomputer malware'
+Register-Action 'Defender quick scan' { Invoke-DefenderQuickScan } 'virus defender scan'
+Register-Action 'Defender full scan' { Start-DefenderFullScan } 'virus defender full scan'
+Register-Action 'Defender offline scan' { Start-DefenderOfflineScan } 'virus defender offline scan rootkit'
+Register-Action 'Microsoft Safety Scanner' { Invoke-SafetyScanner } 'virus microsoft safety scanner second opinion'
+Register-Action 'Open AdwCleaner page' { Open-AdwCleanerPage } 'adwcleaner malwarebytes adware'
+# main buttons
+Register-Action 'Run checkup' { Invoke-Checkup } 'run test scan diagnose'
+Register-Action 'Save reports' { Invoke-SaveReports } 'save report customer tech html'
+Register-Action 'Copy notes' { Invoke-CopyNotes } 'copy notes clipboard'
+Register-Action 'New customer' { Invoke-NewCustomer } 'new clear start over'
+
+# Runs a named action with the busy bar. Returns $true if it finished without an error.
+function Invoke-UiAction([string]$Name) {
+    if ($script:BusyDepth -gt 0) {
+        Set-Status "Please wait - $($script:BusyName) is still running (or press Cancel)."
+        return $false
+    }
+    $sb = $script:ActionMap[$Name]
+    if (-not $sb) { return $false }
+    Hide-Search
+    Start-Busy ($Name.TrimEnd('.'))
+    $ok = $true
+    try { $null = & $sb }
+    catch {
+        $ok = $false
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        if ("$($_.Exception.Message)" -match 'Cancelled') { Add-FixEntry WARN "$($Name.TrimEnd('.')) - cancelled"; Set-Status 'Cancelled.' }
+        else { Add-FixEntry WARN "$($Name.TrimEnd('.')) - error: $($_.Exception.Message)" }
+    }
+    finally { End-Busy }
+    return $ok
+}
+
+# ---------------------------------------------------------------- pinned favorites
+$script:DefaultFavorites = @('FULL SERVICE (one click)', 'Create restore point', 'Fix all safe issues (from the checkup)', 'Malware cleanup...', 'Cleaner (temp files, browser cache)...', 'Startup apps...')
+function Get-Favorites {
+    $p = $script:Settings.PSObject.Properties['Favorites']
+    if ($p) { return @(@($p.Value) | Where-Object { $_ -and $script:ActionMap.Contains([string]$_) }) }
+    return $script:DefaultFavorites
+}
+function Set-SettingValue([string]$Name, $Value) {
+    if ($script:Settings.PSObject.Properties[$Name]) { $script:Settings.$Name = $Value }
+    else { $script:Settings | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
+}
+function Switch-Favorite([string]$Name) {
+    $fav = [System.Collections.ArrayList]@(Get-Favorites)
+    if ($fav -contains $Name) { $fav.Remove($Name); Set-Status "Unpinned: $Name" } else { [void]$fav.Add($Name); Set-Status "Pinned to the top of Fix: $Name" }
+    Set-SettingValue 'Favorites' @($fav)
+    Save-Settings
+    $rebuildTimer.Start()
+}
+# rebuild after the right-click menu has closed
+$rebuildTimer = New-Object System.Windows.Forms.Timer
+$rebuildTimer.Interval = 60
+$rebuildTimer.Add_Tick({ $rebuildTimer.Stop(); Build-FixPage; Build-ToolsPage; Build-HardwarePage; Build-SearchIndex })
+
+# ---------------------------------------------------------------- page building
+function New-ActionButton($Parent, [string]$Name, [int]$Y, [int]$Width) {
+    $b = New-EFButton ($Name.Trim()) $null
+    $b.AlignLeft = $true
+    $b.Tag = $Name
+    $b.SetBounds(2, $Y, $Width, 36)
+    if ($Name -eq 'FULL SERVICE (one click)') { $b.SetPrimary($EFRed); $b.AlignLeft = $true }
+    $b.Add_Click({ [void](Invoke-UiAction ([string]$this.Tag)) })
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $pinned = (Get-Favorites) -contains $Name
+    $label = 'Pin to the top of Fix'; if ($pinned) { $label = 'Unpin' }
+    $mi = $menu.Items.Add($label)
+    $mi.Tag = $Name
+    $mi.Add_Click({ Switch-Favorite ([string]$this.Tag) })
+    $b.ContextMenuStrip = $menu
+    $Parent.Controls.Add($b)
+    return $b
+}
+function Get-PageWidth($Page) { return [math]::Max(220, $Page.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 8) }
+
+function Build-SectionPage($Page, $Sections, [switch]$WithPins) {
+    $Page.SuspendLayout()
+    foreach ($c in @($Page.Controls)) { $Page.Controls.Remove($c); $c.Dispose() }
+    $w = Get-PageWidth $Page
+    $y = 2
+    if ($WithPins) {
+        $fav = @(Get-Favorites)
+        [void](New-Caption $Page 'Pinned' $y); $y += 24
+        if ($fav.Count -eq 0) {
+            $l = New-Label 'Right-click any button to pin it here.' 9 'Regular' $cMuted
+            $l.Location = New-Object System.Drawing.Point(4, $y); $Page.Controls.Add($l); $y += 30
+        }
+        foreach ($n in $fav) { [void](New-ActionButton $Page $n $y $w); $y += 42 }
+        $y += 8
+    }
+    foreach ($sec in $Sections.Keys) {
+        [void](New-Caption $Page $sec $y); $y += 24
+        foreach ($n in $Sections[$sec]) { [void](New-ActionButton $Page $n $y $w); $y += 42 }
+        $y += 8
+    }
+    $Page.ResumeLayout()
+}
+function Build-FixPage { Build-SectionPage $script:Pages['Fix'] $script:FixSections -WithPins }
+function Build-ToolsPage { Build-SectionPage $script:Pages['Tools'] $script:ToolSections }
+function Build-HardwarePage {
+    $hwSections = [ordered]@{ 'Mark each test pass or fail' = @($hwList | ForEach-Object { $_[0] }) }
+    Build-SectionPage $script:Pages['Hardware'] $hwSections
+}
+
+# ---- Check page: visit type + tests
 $rbIn = New-Object System.Windows.Forms.RadioButton
 $rbIn.Checked = $true
 $rbOut = New-Object System.Windows.Forms.RadioButton
 $rbRefurb = New-Object System.Windows.Forms.RadioButton
+[void](New-Caption $tabCheck 'Visit' 2)
 $modeButtons = @()
 foreach ($m in @(@('Check-in', $rbIn), @('Pickup', $rbOut), @('Refurb', $rbRefurb))) {
     $b = New-EFButton $m[0] $null
-    $b.FillColor = [System.Drawing.Color]::White
+    $b.FillColor = $cWhite
     $b.HoverColor = [System.Drawing.Color]::FromArgb(248, 249, 250)
     $b.BorderColor = $cLine
     $b.TextColor = [System.Drawing.Color]::FromArgb(91, 97, 104)
@@ -4716,7 +5239,7 @@ foreach ($m in @(@('Check-in', $rbIn), @('Pickup', $rbOut), @('Refurb', $rbRefur
     $b.SelectedText = $EFRed
     $b.SelectedBorder = $EFRed
     $b.Tag = $m[1]
-    $leftCard.Controls.Add($b)
+    $tabCheck.Controls.Add($b)
     $modeButtons += $b
 }
 function Set-Mode($Radio) {
@@ -4726,42 +5249,22 @@ function Set-Mode($Radio) {
 }
 foreach ($b in $modeButtons) { $b.Add_Click({ Set-Mode $this.Tag }) }
 
-# pages
-function New-Page {
-    $p = New-Object System.Windows.Forms.Panel
-    $p.BackColor = [System.Drawing.Color]::White
-    $p.AutoScroll = $true
-    $leftCard.Controls.Add($p)
-    return $p
-}
-$tabAuto = New-Page
-$tabHw = New-Page
-$tabFix = New-Page
-
-function New-Caption($Parent, [string]$Text, [int]$Y) {
-    $l = New-Object System.Windows.Forms.Label
-    $l.Text = $Text.ToUpper()
-    $l.ForeColor = [System.Drawing.Color]::FromArgb(138, 144, 151)
-    $l.Font = New-Object System.Drawing.Font('Segoe UI', 8.25, [System.Drawing.FontStyle]::Bold)
-    $l.AutoSize = $true
-    $l.Location = New-Object System.Drawing.Point(4, $Y)
-    $Parent.Controls.Add($l)
-}
-
-New-Caption $tabAuto 'Automatic tests' 4
-$y = 26
+[void](New-Caption $tabCheck 'Automatic tests' 72)
+$y = 96
 $boxes = @()
 foreach ($k in $tests.Keys) {
     $cb = New-Object System.Windows.Forms.CheckBox
     $cb.Text = $k
+    $cb.UseMnemonic = $false
     $cb.Tag = $tests[$k]
     $cb.Checked = ($tests[$k] -ne 'Test-DiskSpeed' -and $tests[$k] -ne 'Test-RefurbReady')
     $cb.AutoSize = $true
+    $cb.BackColor = $cWhite
     $cb.Font = New-Object System.Drawing.Font('Segoe UI', 10)
     $cb.ForeColor = [System.Drawing.Color]::FromArgb(51, 56, 61)
     $cb.Cursor = [System.Windows.Forms.Cursors]::Hand
     $cb.Location = New-Object System.Drawing.Point(4, $y)
-    $tabAuto.Controls.Add($cb)
+    $tabCheck.Controls.Add($cb)
     $boxes += $cb
     $y += 28
 }
@@ -4769,91 +5272,248 @@ foreach ($lk in @(@('Select all', 4, $true), @('Select none', 84, $false))) {
     $l = New-Object System.Windows.Forms.LinkLabel
     $l.Text = $lk[0]
     $l.AutoSize = $true
+    $l.BackColor = $cWhite
     $l.LinkColor = $EFRed
     $l.ActiveLinkColor = $EFRed
     $l.LinkBehavior = 'HoverUnderline'
     $l.Location = New-Object System.Drawing.Point($lk[1], ($y + 4))
     $l.Tag = $lk[2]
     $l.Add_LinkClicked({ foreach ($b in $boxes) { $b.Checked = [bool]$this.Tag } })
-    $tabAuto.Controls.Add($l)
+    $tabCheck.Controls.Add($l)
 }
 
-function New-SideButton($Parent, [string]$Text, [int]$Y, [scriptblock]$Action) {
-    $b = New-EFButton ($Text.Trim()) $Action
-    $b.AlignLeft = $true
-    $b.Size = New-Object System.Drawing.Size(262, 36)
-    $b.Location = New-Object System.Drawing.Point(2, $Y)
-    $Parent.Controls.Add($b)
+# ---- Malware cleanup page: guided steps with ticks
+$script:MalwareChecks = @()
+function Build-MalwarePage {
+    $pg = $script:Pages['Malware']
+    $old = @($script:MalwareChecks | ForEach-Object { $_.Checked })
+    $pg.SuspendLayout()
+    foreach ($c in @($pg.Controls)) { $pg.Controls.Remove($c); $c.Dispose() }
+    $w = Get-PageWidth $pg
+    $back = New-Object System.Windows.Forms.LinkLabel
+    $back.Text = [string][char]0x2039 + ' Back to Fix'
+    $back.AutoSize = $true; $back.BackColor = $cWhite
+    $back.LinkColor = $EFRed; $back.ActiveLinkColor = $EFRed; $back.LinkBehavior = 'HoverUnderline'
+    $back.Location = New-Object System.Drawing.Point(4, 2)
+    $back.Add_LinkClicked({ Select-Page 'Fix' })
+    $pg.Controls.Add($back)
+    $steps = @(
+        ,@('RKill (BleepingComputer)', 'Stops malware that is running right now so the scanners can work. Run it, then scan straight away - do not restart.', @(,@('Open RKill page', $false)))
+        ,@('Microsoft Defender scan', 'Updates virus definitions, scans and removes threats. Quick scan takes 5-15 minutes.', @(@('Defender quick scan', $true), @('Defender full scan', $true), @('Defender offline scan', $true)))
+        ,@('Microsoft Safety Scanner', 'A second opinion from Microsoft. Downloads about 200 MB, then scans for 10-30 minutes.', @(,@('Microsoft Safety Scanner', $true)))
+        ,@('Malwarebytes AdwCleaner', 'Adware, junk toolbars and browser hijackers. Run it yourself and review what it finds before cleaning.', @(,@('Open AdwCleaner page', $false)))
+        ,@('Hiding places and browsers', 'Removes what brings malware back after a restart, bad browser extensions and hijacked search pages.', @(@('Malware hiding places...', $true), @('Remove browser extensions...', $true), @('Reset browsers (hijacked search)', $true)))
+    )
+    $short = @{ 'Open RKill page' = 'Open RKill page'; 'Defender quick scan' = 'Quick scan'; 'Defender full scan' = 'Full scan'; 'Defender offline scan' = 'Offline scan'
+        'Microsoft Safety Scanner' = 'Run Safety Scanner'; 'Open AdwCleaner page' = 'Open AdwCleaner page'; 'Malware hiding places...' = 'Hiding places'
+        'Remove browser extensions...' = 'Extensions'; 'Reset browsers (hijacked search)' = 'Reset browsers' }
+    $script:MalwareChecks = @()
+    $y = 30
+    $btnFont = New-Object System.Drawing.Font('Segoe UI', 9)
+    for ($i = 0; $i -lt $steps.Count; $i++) {
+        $st = $steps[$i]
+        $cb = New-Object System.Windows.Forms.CheckBox
+        $cb.Text = "$($i + 1).  $($st[0])"
+        $cb.UseMnemonic = $false
+        $cb.AutoSize = $true; $cb.BackColor = $cWhite
+        $cb.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+        $cb.Location = New-Object System.Drawing.Point(4, $y)
+        if ($i -lt $old.Count) { $cb.Checked = [bool]$old[$i] }
+        $pg.Controls.Add($cb)
+        $script:MalwareChecks += $cb
+        $y += 28
+        $d = New-Label $st[1] 9 'Regular' $cMuted
+        $d.AutoSize = $false
+        $hgt = [System.Windows.Forms.TextRenderer]::MeasureText($st[1], $d.Font, (New-Object System.Drawing.Size(($w - 24), 0)), [System.Windows.Forms.TextFormatFlags]::WordBreak).Height
+        $d.SetBounds(24, $y, $w - 22, $hgt + 2)
+        $pg.Controls.Add($d)
+        $y += $hgt + 6
+        $x = 24
+        foreach ($bt in $st[2]) {
+            $txt = $short[$bt[0]]
+            $bw = [System.Windows.Forms.TextRenderer]::MeasureText($txt, $btnFont).Width + 26
+            if ($x + $bw -gt $w + 2) { $x = 24; $y += 36 }
+            $b = New-EFButton $txt $null
+            $b.Font = $btnFont
+            $b.Tag = [pscustomobject]@{ Name = $bt[0]; Step = $i; Tick = [bool]$bt[1] }
+            $b.SetBounds($x, $y, $bw, 30)
+            $b.Add_Click({
+                $t = $this.Tag
+                $res = @(Invoke-UiAction $t.Name)
+                $ok = ($res.Count -gt 0 -and $res[-1] -eq $true)
+                if ($ok -and $t.Tick -and $t.Step -lt $script:MalwareChecks.Count) { $script:MalwareChecks[$t.Step].Checked = $true }
+            })
+            $pg.Controls.Add($b)
+            $x += $bw + 6
+        }
+        $y += 46
+    }
+    $tip = New-Label 'Tick RKill and AdwCleaner yourself once you have run them.' 8.5 'Regular' $cMuted
+    $tip.Location = New-Object System.Drawing.Point(4, $y)
+    $pg.Controls.Add($tip)
+    $pg.ResumeLayout()
 }
 
-New-Caption $tabHw 'Hardware tests - mark each pass or fail' 4
-$hwList = @(
-    @('Keyboard test', { Show-KeyboardTest }),
-    @('Screen / dead pixel test', { Show-ScreenTest }),
-    @('Webcam and microphone test', { try { Show-CamMicTest } catch { Add-FixEntry WARN "Webcam/mic test error: $($_.Exception.Message)" } }),
-    @('Speaker test (left / right)', { Show-SpeakerTest }),
-    @('USB port test', { Show-UsbTest }),
-    @('Touchpad / touchscreen test', { Show-TouchTest }),
-    @('GPU stress test (graphics card)', { try { Show-GpuStressTest } catch { Add-FixEntry WARN "GPU stress test error: $($_.Exception.Message)" } }),
-    @('Battery drain test (laptops)', { try { Show-BatteryDrainTest } catch { [EFPower]::KeepAwake($false); Add-FixEntry WARN "Battery test error: $($_.Exception.Message)" } }),
-    @('Stress test (CPU at 100% + temps)', { try { Show-StressTest } catch { Add-FixEntry WARN "Stress test error: $($_.Exception.Message)" } })
-)
-$y = 28
-foreach ($h in $hwList) { New-SideButton $tabHw $h[0] $y $h[1]; $y += 42 }
+# ---- Settings page: shop info, report options, prices
+$script:SettingsFields = @{}
+function Build-SettingsPage {
+    $pg = $script:Pages['Settings']
+    $pg.SuspendLayout()
+    foreach ($c in @($pg.Controls)) { $pg.Controls.Remove($c); $c.Dispose() }
+    $w = Get-PageWidth $pg
+    $script:SettingsFields = @{}
+    $y = 2
+    [void](New-Caption $pg 'Shop' $y); $y += 24
+    foreach ($f in @(@('ShopName', 'Shop name'), @('ShopPhone', 'Phone'), @('ShopWebsite', 'Website'), @('ShopHours', 'Hours'))) {
+        $l = New-Label $f[1] 9 'Regular' $cMuted
+        $l.Location = New-Object System.Drawing.Point(4, $y); $pg.Controls.Add($l); $y += 20
+        $t = New-Object System.Windows.Forms.TextBox
+        $t.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+        $t.Text = [string]$script:Settings.($f[0])
+        $t.SetBounds(4, $y, $w - 4, 26); $pg.Controls.Add($t); $y += 34
+        $script:SettingsFields[$f[0]] = $t
+    }
+    $y += 4
+    [void](New-Caption $pg 'Reports and full service' $y); $y += 24
+    foreach ($f in @(@('ShowRecommendationsOnCustomerReport', 'Show suggested repairs with prices on the customer report', $false),
+                     @('FullServiceAddSupportInfo', 'Full service adds Electronic Fix support info and desktop shortcut', $true))) {
+        $cb = New-Object System.Windows.Forms.CheckBox
+        $cb.Text = $f[1]; $cb.UseMnemonic = $false; $cb.BackColor = $cWhite
+        $cb.AutoSize = $false; $cb.SetBounds(4, $y, $w - 4, 40)
+        $cb.CheckAlign = 'TopLeft'; $cb.TextAlign = 'TopLeft'
+        $v = $script:Settings.PSObject.Properties[$f[0]]
+        if ($v) { $cb.Checked = [bool]$v.Value } else { $cb.Checked = [bool]$f[2] }
+        $pg.Controls.Add($cb); $y += 44
+        $script:SettingsFields[$f[0]] = $cb
+    }
+    $y += 4
+    [void](New-Caption $pg 'Prices (shown with suggestions)' $y); $y += 24
+    $grid = New-Object System.Windows.Forms.DataGridView
+    $grid.BackgroundColor = $cWhite
+    $grid.BorderStyle = 'FixedSingle'
+    $grid.RowHeadersVisible = $false
+    $grid.AllowUserToResizeRows = $false
+    $grid.AutoSizeColumnsMode = 'Fill'
+    $grid.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    [void]$grid.Columns.Add('Item', 'Repair / upgrade')
+    [void]$grid.Columns.Add('Price', 'Price')
+    $grid.Columns[0].FillWeight = 70; $grid.Columns[1].FillWeight = 30
+    if ($script:Settings.Prices) { foreach ($pp in $script:Settings.Prices.PSObject.Properties) { [void]$grid.Rows.Add([string]$pp.Name, [string]$pp.Value) } }
+    $grid.SetBounds(4, $y, $w - 4, 230); $pg.Controls.Add($grid); $y += 240
+    $script:SettingsFields['Prices'] = $grid
+    [void](New-Caption $pg 'Advanced' $y); $y += 24
+    $l = New-Label 'Tool update address' 9 'Regular' $cMuted
+    $l.Location = New-Object System.Drawing.Point(4, $y); $pg.Controls.Add($l); $y += 20
+    $t = New-Object System.Windows.Forms.TextBox
+    $t.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $t.Text = [string]$script:Settings.UpdateUrl
+    $t.SetBounds(4, $y, $w - 4, 24); $pg.Controls.Add($t); $y += 34
+    $script:SettingsFields['UpdateUrl'] = $t
+    $adv = New-EFButton 'Edit app and startup lists (settings file)...' $null
+    $adv.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $adv.SetBounds(4, $y, $w - 4, 32)
+    $adv.Add_Click({
+        Start-Process notepad.exe -ArgumentList ('"' + $script:SettingsPath + '"') -Wait
+        Read-Settings; Build-SettingsPage; Set-Status 'Settings reloaded from the file.'
+    })
+    $pg.Controls.Add($adv); $y += 44
+    $save = New-EFButton 'Save settings' $null
+    $save.SetPrimary($EFRed)
+    $save.SetBounds(4, $y, [int](($w - 10) * 0.6), 38)
+    $save.Add_Click({ Save-SettingsPage })
+    $pg.Controls.Add($save)
+    $undo = New-EFButton 'Undo changes' $null
+    $undo.SetBounds($save.Right + 6, $y, $w - $save.Width - 6, 38)
+    $undo.Add_Click({ Read-Settings; Build-SettingsPage; Set-Status 'Changes undone.' })
+    $pg.Controls.Add($undo)
+    $y += 50
+    $pad = New-Object System.Windows.Forms.Label
+    $pad.SetBounds(0, $y, 10, 10); $pg.Controls.Add($pad)
+    $pg.ResumeLayout()
+}
+function Save-SettingsPage {
+    try {
+        foreach ($k in 'ShopName', 'ShopPhone', 'ShopWebsite', 'ShopHours', 'UpdateUrl') { Set-SettingValue $k ($script:SettingsFields[$k].Text.Trim()) }
+        foreach ($k in 'ShowRecommendationsOnCustomerReport', 'FullServiceAddSupportInfo') { Set-SettingValue $k ([bool]$script:SettingsFields[$k].Checked) }
+        $grid = $script:SettingsFields['Prices']
+        [void]$grid.EndEdit()
+        $prices = [ordered]@{}
+        foreach ($r in $grid.Rows) {
+            if ($r.IsNewRow) { continue }
+            $item = ([string]$r.Cells[0].Value).Trim()
+            if ($item) { $prices[$item] = ([string]$r.Cells[1].Value).Trim() }
+        }
+        Set-SettingValue 'Prices' ([pscustomobject]$prices)
+        Save-Settings
+        Read-Settings
+        Set-Status 'Settings saved.'
+    } catch { Set-Status "Could not save settings: $($_.Exception.Message)" }
+}
 
-New-Caption $tabFix 'Make a restore point first' 4
-$fixList = @(
-    @('FULL SERVICE (one click)', $FixFull), @('1. Create restore point', $FixRestorePoint),
-    @('Fix all safe issues (from the checkup)', $FixSafeAll), @('Find and install missing drivers', $FixDrivers),
-    @('Install Windows updates', $FixWinUpd), @('Windows repairs (clock, printing, sound...)', $FixRepairs),
-    @('Drive repair (errors, optimize, old Windows)', $FixDrive), @('Explain blue screen crashes', $FixBsod),
-    @('Network troubleshooter', $FixNetTrouble), @('Malware hiding places...', $FixPersist),
-    @('Remove browser extensions...', $FixExt), @('Reset or reinstall Windows...', $FixResetWin),
-    @('Back up customer data...', $FixBackup), @('Restore from backup...', $FixRestore),
-    @('Startup apps...', $FixStartup), @('Cleaner (temp files, browser cache)...', $FixCleaner),
-    @('Remove programs / bloatware...', $FixPrograms), @('Turn off ads, tips and pop-ups...', $FixTweaks),
-    @('Malware scan...', $FixMalware), @('Reset browsers (hijacked search)', $FixBrowsers),
-    @('Install apps...', $FixApps), @('Update everything', $FixUpdate),
-    @('Add Electronic Fix to Windows...', $FixBrand),
-    @('Power plan: Balanced', $FixPower), @('Flush DNS', $FixDns), @('Reset network', $FixNetwork),
-    @('Fix Windows Update', $FixWindowsUpdate), @('System file repair (DISM + SFC)', $FixSfc),
-    @('Memory test (restarts PC)', $FixMemTest), @('Check for tool updates', $FixToolUpdate), @('Settings (prices, apps, shop info)', $FixSettings)
-)
-$y = 28
-foreach ($fx in $fixList) { New-SideButton $tabFix $fx[0] $y $fx[1]; $y += 42 }
-$fullBtn = $tabFix.Controls | Where-Object { $_.Text -eq 'FULL SERVICE (one click)' } | Select-Object -First 1
-if ($fullBtn) { $fullBtn.SetPrimary($EFRed); $fullBtn.AlignLeft = $true }
-
+# ---- page switching
+$script:PageInfo = @{
+    'Check'    = @('Check', 'Pick the visit, tick the tests, then run.')
+    'Fix'      = @('Fix', 'Right-click any button to pin it to the top.')
+    'Hardware' = @('Hardware', 'Each test asks you to mark it pass or fail.')
+    'Tools'    = @('Tools', 'Data, software and Windows tools.')
+    'Malware'  = @('Malware cleanup', 'Work down the list. Ticks show what is done.')
+    'Settings' = @('Settings', 'Shop details, report options and prices.')
+}
+$script:CurrentPage = 'Check'
+function Select-Page([string]$Name) {
+    if (-not $script:Pages.Contains($Name)) { return }
+    $script:CurrentPage = $Name
+    foreach ($k in $script:Pages.Keys) { $script:Pages[$k].Visible = ($k -eq $Name) }
+    $pageTitle.Text = $script:PageInfo[$Name][0]
+    $pageSub.Text = $script:PageInfo[$Name][1]
+    $navName = $Name; if ($Name -eq 'Malware') { $navName = 'Fix' }
+    $nav.SelectItem([array]::IndexOf($script:NavPages, $navName))
+    $runBtn.Visible = ($Name -eq 'Check')
+    if ($Name -eq 'Settings') { Build-SettingsPage }
+    & $layoutLeft
+}
 function Show-Page([string]$Name) {
-    $tabAuto.Visible = ($Name -eq 'Tests')
-    $tabHw.Visible = ($Name -eq 'Hardware')
-    $tabFix.Visible = ($Name -eq 'Fixes')
-    foreach ($b in $segButtons) { $b.Selected = ($b.Tag -eq $Name); $b.Invalidate() }
+    $map = @{ 'Tests' = 'Check'; 'Fixes' = 'Fix' }
+    if ($map.ContainsKey($Name)) { $Name = $map[$Name] }
+    Select-Page $Name
 }
-foreach ($b in $segButtons) { $b.Add_Click({ Show-Page $this.Tag }) }
+$nav.Add_ItemClicked({ Select-Page $script:NavPages[$nav.ClickedIndex] })
 
 # bottom of the left card
 $runBtn = New-EFButton 'Run checkup' $null
 $runBtn.SetPrimary($EFRed)
 $runBtn.Radius = 10
 $runBtn.Font = New-Object System.Drawing.Font('Segoe UI', 11)
+$runBtn.Add_Click({ [void](Invoke-UiAction 'Run checkup') })
 $leftCard.Controls.Add($runBtn)
 $saveBtn = New-EFButton 'Save reports' $null
+$saveBtn.Add_Click({ [void](Invoke-UiAction 'Save reports') })
 $leftCard.Controls.Add($saveBtn)
 $copyBtn = New-EFButton 'Copy notes' $null
+$copyBtn.Add_Click({ [void](Invoke-UiAction 'Copy notes') })
 $leftCard.Controls.Add($copyBtn)
 $newBtn = New-EFButton 'New' $null
+$newBtn.Add_Click({ [void](Invoke-UiAction 'New customer') })
 $leftCard.Controls.Add($newBtn)
-$progress = New-Object EFProgress
-$leftCard.Controls.Add($progress)
-$statusLabel = New-Object System.Windows.Forms.Label
-$statusLabel.Text = 'Ready.'
-$statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(122, 128, 135)
-$statusLabel.BackColor = [System.Drawing.Color]::White
-$statusLabel.Font = New-Object System.Drawing.Font('Segoe UI', 9)
-$leftCard.Controls.Add($statusLabel)
 
-# right card: summary counters + results list
+$layoutLeft = {
+    $pad = 14; $W = $leftCard.Width; $H = $leftCard.Height; $inner = $W - 2 * $pad
+    $pageTitle.Location = New-Object System.Drawing.Point(($pad + 2), 12)
+    $pageSub.Location = New-Object System.Drawing.Point(($pad + 3), 42)
+    $fTop = $H - $pad - 36
+    $w1 = [int](($inner - 12) * 0.38); $w2 = [int](($inner - 12) * 0.36); $w3 = $inner - 12 - $w1 - $w2
+    $saveBtn.SetBounds($pad, $fTop, $w1, 36)
+    $copyBtn.SetBounds($pad + $w1 + 6, $fTop, $w2, 36)
+    $newBtn.SetBounds($pad + $w1 + $w2 + 12, $fTop, $w3, 36)
+    $bottom = $fTop - 10
+    if ($runBtn.Visible) { $runBtn.SetBounds($pad, $fTop - 54, $inner, 46); $bottom = $fTop - 64 }
+    $pageTop = 72
+    foreach ($p in $script:Pages.Values) { $p.SetBounds($pad, $pageTop, $inner + 4, $bottom - $pageTop) }
+    $mw = [int](((Get-PageWidth $tabCheck) - 12) / 3)
+    for ($i = 0; $i -lt 3; $i++) { $modeButtons[$i].SetBounds(2 + $i * ($mw + 6), 26, $mw, 34) }
+}
+
+# ---------------------------------------------------------------- right card: counters + results
 $chipFail = New-Object EFChip
 $chipFail.FillColor = [System.Drawing.Color]::FromArgb(251, 231, 231); $chipFail.TextColor = [System.Drawing.Color]::FromArgb(180, 35, 35); $chipFail.Caption = 'Problems'
 $chipWarn = New-Object EFChip
@@ -4872,42 +5532,308 @@ $chipHealth.Caption = 'Health score'
 $chipHealth.Visible = $false
 $chipHealth.Cursor = [System.Windows.Forms.Cursors]::Default
 $rightCard.Controls.Add($chipHealth)
+$resultsLbl = New-Label 'Results' 9 'Bold' $cMuted
+$rightCard.Controls.Add($resultsLbl)
+$foldLink = New-Object System.Windows.Forms.LinkLabel
+$foldLink.Text = 'Collapse all'
+$foldLink.AutoSize = $true; $foldLink.BackColor = $cWhite
+$foldLink.LinkColor = $EFRed; $foldLink.ActiveLinkColor = $EFRed; $foldLink.LinkBehavior = 'HoverUnderline'
+$foldLink.Add_LinkClicked({
+    $collapse = ($foldLink.Text -eq 'Collapse all')
+    $out.SetAllCollapsed($collapse)
+    if ($collapse) { $foldLink.Text = 'Expand all' } else { $foldLink.Text = 'Collapse all' }
+    & $layoutRight
+})
+$rightCard.Controls.Add($foldLink)
 $out = New-Object EFResultList
 $rightCard.Controls.Add($out)
-$out.Add_RowAction({ Invoke-RowAction $out.LastAction })
+$out.Add_RowAction({ Invoke-RowActionUi $out.LastAction })
 
-$layoutBody = {
-    $cw = $form.ClientSize.Width; $ch = $form.ClientSize.Height
-    $top = 76 + 16
-    $lw = 320
-    $leftCard.SetBounds(16, $top, $lw, $ch - $top - 16)
-    $rightCard.SetBounds(16 + $lw + 16, $top, $cw - $lw - 48, $ch - $top - 16)
-
-    $pad = 14; $W = $leftCard.Width; $H = $leftCard.Height; $inner = $W - 2 * $pad
-    $seg.SetBounds($pad, $pad, $inner, 40)
-    $sw = [int](($inner - 6) / 3)
-    for ($i = 0; $i -lt 3; $i++) { $segButtons[$i].SetBounds(3 + $i * $sw, 3, $sw, 34) }
-    $my = $pad + 40 + 10
-    $mw = [int](($inner - 12) / 3)
-    for ($i = 0; $i -lt 3; $i++) { $modeButtons[$i].SetBounds($pad + $i * ($mw + 6), $my, $mw, 32) }
-    $bTop = $H - $pad - 152
-    $pageTop = $my + 32 + 12
-    foreach ($p in @($tabAuto, $tabHw, $tabFix)) { $p.SetBounds($pad, $pageTop, $inner + 4, $bTop - $pageTop - 8) }
-    $runBtn.SetBounds($pad, $bTop, $inner, 46)
-    $w1 = [int](($inner - 12) * 0.38); $w2 = [int](($inner - 12) * 0.36); $w3 = $inner - 12 - $w1 - $w2
-    $saveBtn.SetBounds($pad, $bTop + 54, $w1, 36)
-    $copyBtn.SetBounds($pad + $w1 + 6, $bTop + 54, $w2, 36)
-    $newBtn.SetBounds($pad + $w1 + $w2 + 12, $bTop + 54, $w3, 36)
-    $progress.SetBounds($pad, $bTop + 102, $inner, 6)
-    $statusLabel.SetBounds($pad, $bTop + 114, $inner, 38)
-
+$layoutRight = {
     $RW = $rightCard.Width; $RH = $rightCard.Height
     $x = 20
     $cw2 = [int][math]::Min([double]124, [math]::Floor(($RW - 40 - 40) / 5))
     foreach ($c in @($chipFail, $chipWarn, $chipPass, $chipFix)) { $c.SetBounds($x, 18, $cw2, 62); $x += $cw2 + 10 }
     $chipHealth.SetBounds($RW - 20 - $cw2 - 16, 18, $cw2 + 16, 62)
-    $out.SetBounds(16, 94, $RW - 32, $RH - 110)
+    $resultsLbl.Location = New-Object System.Drawing.Point(22, 92)
+    $foldLink.Location = New-Object System.Drawing.Point(($RW - 22 - $foldLink.PreferredWidth), 92)
+    $out.SetBounds(16, 114, $RW - 32, $RH - 130)
+}
+
+# ---------------------------------------------------------------- task bar (bottom)
+$taskBar = New-Object System.Windows.Forms.Panel
+$taskBar.BackColor = $cWhite
+$form.Controls.Add($taskBar)
+$taskLine = New-Object System.Windows.Forms.Panel
+$taskLine.BackColor = $cLine
+$taskBar.Controls.Add($taskLine)
+$taskName = New-Label '' 9.5 'Bold' $cText
+$taskBar.Controls.Add($taskName)
+$statusLabel = New-Label 'Ready.' 9.5 'Regular' ([System.Drawing.Color]::FromArgb(91, 97, 104))
+$statusLabel.AutoSize = $false
+$statusLabel.AutoEllipsis = $true
+$statusLabel.TextAlign = 'MiddleLeft'
+$taskBar.Controls.Add($statusLabel)
+$progress = New-Object EFProgress
+$taskBar.Controls.Add($progress)
+$cancelBtn = New-EFButton 'Cancel' $null
+$cancelBtn.Enabled = $false
+$cancelBtn.Add_Click({
+    if ($script:BusyDepth -gt 0) {
+        $script:CancelReq = $true
+        $cancelBtn.Text = 'Stopping...'
+        $cancelBtn.Enabled = $false
+        Set-Status 'Stopping - this can take a few seconds...'
+    }
+})
+$taskBar.Controls.Add($cancelBtn)
+$monLabel = New-Label '' 9.5 'Regular' $cMuted
+$monLabel.AutoSize = $false
+$monLabel.TextAlign = 'MiddleRight'
+$taskBar.Controls.Add($monLabel)
+
+$layoutTask = {
+    $w = $taskBar.Width; $h = $taskBar.Height
+    $taskLine.SetBounds(0, 0, $w, 1)
+    $monLabel.SetBounds($w - 16 - 290, 12, 290, 24)
+    $cancelBtn.SetBounds($monLabel.Left - 16 - 92, 7, 92, 34)
+    $progress.SetBounds($cancelBtn.Left - 14 - 180, 21, 180, 6)
+    $x = 16
+    if ($taskName.Text) { $taskName.Location = New-Object System.Drawing.Point(16, 14); $x = 16 + $taskName.PreferredWidth + 6 }
+    $taskName.Visible = [bool]$taskName.Text
+    $statusLabel.SetBounds($x, 12, [math]::Max(60, $progress.Left - 20 - $x), 24)
+}
+
+# ---------------------------------------------------------------- side panel (questions and messages)
+$sidePanel = New-Object EFCard
+$sidePanel.BackColor = $cWhite
+$sidePanel.BorderColor = [System.Drawing.Color]::FromArgb(196, 200, 206)
+$sidePanel.Visible = $false
+$form.Controls.Add($sidePanel)
+$sideBar = New-Object System.Windows.Forms.Panel
+$sideBar.BackColor = $EFRed
+$sidePanel.Controls.Add($sideBar)
+$sideTitle = New-Label '' 12 'Bold'
+$sideTitle.AutoSize = $false
+$sideTitle.AutoEllipsis = $true
+$sidePanel.Controls.Add($sideTitle)
+$sideMsgHost = New-Object System.Windows.Forms.Panel
+$sideMsgHost.BackColor = $cWhite
+$sideMsgHost.AutoScroll = $true
+$sidePanel.Controls.Add($sideMsgHost)
+$sideMsg = New-Label '' 10 'Regular' ([System.Drawing.Color]::FromArgb(51, 56, 61))
+$sideMsgHost.Controls.Add($sideMsg)
+$script:SidePanel = $sidePanel
+$script:AskResult = $null
+
+function Show-SidePanelAsk([string]$Text, [string]$Caption, [string]$Buttons, [string]$Icon) {
+    $btnSet = switch ($Buttons) {
+        'YesNo'            { 'Yes', 'No' }
+        'YesNoCancel'      { 'Yes', 'No', 'Cancel' }
+        'OKCancel'         { 'OK', 'Cancel' }
+        'RetryCancel'      { 'Retry', 'Cancel' }
+        'AbortRetryIgnore' { 'Abort', 'Retry', 'Ignore' }
+        default            { 'OK' }
+    }
+    $btnSet = @($btnSet)
+    $barColor = $EFRed
+    if ($Icon -match 'Warning|Exclamation') { $barColor = [System.Drawing.Color]::FromArgb(224, 138, 0) }
+    elseif ($Icon -match 'Information|Asterisk') { $barColor = [System.Drawing.Color]::FromArgb(37, 99, 235) }
+    $sideBar.BackColor = $barColor
+    $cap = $Caption -replace '^Electronic Fix - ', ''
+    if (-not $cap) { $cap = 'Electronic Fix' }
+    $sideTitle.Text = $cap
+    $sideMsg.Text = $Text
+
+    $pw = 420
+    $msgW = $pw - 48
+    $sideMsg.AutoSize = $false
+    $msgH = [System.Windows.Forms.TextRenderer]::MeasureText($Text, $sideMsg.Font, (New-Object System.Drawing.Size(($msgW - 22), 0)), ([System.Windows.Forms.TextFormatFlags]::WordBreak -bor [System.Windows.Forms.TextFormatFlags]::NoPrefix)).Height + 6
+    $sideMsg.SetBounds(0, 0, $msgW - 18, $msgH)
+    $maxMsg = [math]::Max(120, $rightCard.Height - 150)
+    $hostH = [int][math]::Min($msgH + 4, $maxMsg)
+    $ph = 18 + 30 + 10 + $hostH + 18 + 38 + 18
+    $px = $form.ClientSize.Width - 16 - $pw - 8
+    $py = $rightCard.Top + 8
+    $sidePanel.SetBounds($px, $py, $pw, $ph)
+    $sideBar.SetBounds(1, 14, 4, $ph - 28)
+    $sideTitle.SetBounds(24, 18, $pw - 48, 28)
+    $sideMsgHost.SetBounds(24, 56, $msgW, $hostH)
+
+    foreach ($c in @($sidePanel.Controls | Where-Object { $_ -is [EFButton] })) { $sidePanel.Controls.Remove($c); $c.Dispose() }
+    $bx = $pw - 24
+    $made = @{}
+    for ($i = $btnSet.Count - 1; $i -ge 0; $i--) {
+        $b = New-EFButton $btnSet[$i] $null
+        $b.Tag = $btnSet[$i]
+        $bw = [math]::Max(92, [System.Windows.Forms.TextRenderer]::MeasureText($btnSet[$i], $b.Font).Width + 30)
+        $bx -= $bw
+        $b.SetBounds($bx, $ph - 18 - 38, $bw, 38)
+        $bx -= 8
+        if ($i -eq 0) { $b.SetPrimary($EFRed) }
+        $b.Add_Click({ $script:AskResult = [string]$this.Tag })
+        $sidePanel.Controls.Add($b)
+        $made[$btnSet[$i]] = $b
+    }
+    $cancelKey = 'OK'
+    if ($btnSet -contains 'Cancel') { $cancelKey = 'Cancel' } elseif ($btnSet -contains 'No') { $cancelKey = 'No' }
+
+    $locked = @($nav, $leftCard, $rightCard, $stepCard, $searchCard)
+    $script:AskResult = $null
+    $sidePanel.Visible = $true
+    $sidePanel.BringToFront()
+    foreach ($c in $locked) { $c.Enabled = $false }
+    $form.AcceptButton = $made[$btnSet[0]]
+    $form.CancelButton = $made[$cancelKey]
+    [void]$made[$btnSet[0]].Focus()
+    try {
+        while ($null -eq $script:AskResult -and $form.Visible -and -not $form.IsDisposed) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 15
+        }
+    } finally {
+        foreach ($c in $locked) { $c.Enabled = $true }
+        $sidePanel.Visible = $false
+        $form.AcceptButton = $null
+        $form.CancelButton = $null
+    }
+    $res = $script:AskResult
+    if (-not $res) { $res = $cancelKey }
+    return [System.Windows.Forms.DialogResult]$res
+}
+
+# ---------------------------------------------------------------- search (Ctrl+K)
+$script:SearchIndex = @()
+$script:SearchHits = @()
+$script:PageOfAction = @{}
+function Build-SearchIndex {
+    $idx = New-Object System.Collections.ArrayList
+    foreach ($sec in $script:FixSections.Keys) { foreach ($n in $script:FixSections[$sec]) { $script:PageOfAction[$n] = 'Fix' } }
+    foreach ($sec in $script:ToolSections.Keys) { foreach ($n in $script:ToolSections[$sec]) { $script:PageOfAction[$n] = 'Tools' } }
+    foreach ($h in $hwList) { $script:PageOfAction[$h[0]] = 'Hardware' }
+    foreach ($n in 'Open RKill page', 'Defender quick scan', 'Defender full scan', 'Defender offline scan', 'Microsoft Safety Scanner', 'Open AdwCleaner page') { $script:PageOfAction[$n] = 'Malware' }
+    $testKeys = @{
+        'Network & speed test' = 'internet wifi wi-fi slow speed ping'; 'Performance / slowness' = 'slow cpu ram memory lag'
+        'Drivers (Device Manager)' = 'driver missing device'; 'Battery health' = 'laptop battery'
+        'Storage / hard drive' = 'disk ssd hdd space'; 'Detailed drive health' = 'smart disk ssd hdd'
+        'Temperatures' = 'heat hot fan overheating'; 'Graphics card (GPU)' = 'video gpu graphics'
+        'Malware hiding places' = 'virus malware startup'; 'Bloatware & scam check' = 'bloat scam toolbar'
+        'Windows & security' = 'antivirus defender firewall updates activation'; 'Crash history' = 'bsod blue screen crash'
+    }
+    foreach ($cb in $boxes) {
+        [void]$idx.Add([pscustomobject]@{ Name = $cb.Text; Kind = 'test'; Page = 'Check'; Ref = $cb; Text = ($cb.Text + ' test check ' + [string]$testKeys[$cb.Text]).ToLower() })
+    }
+    foreach ($n in $script:ActionMap.Keys) {
+        $pg = $script:PageOfAction[$n]
+        [void]$idx.Add([pscustomobject]@{ Name = $n; Kind = 'action'; Page = $pg; Ref = $null; Text = ($n + ' ' + [string]$script:ActionKeys[$n]).ToLower() })
+    }
+    foreach ($pn in $script:PageInfo.Keys) {
+        [void]$idx.Add([pscustomobject]@{ Name = "$($script:PageInfo[$pn][0]) page"; Kind = 'page'; Page = $pn; Ref = $null; Text = ("$pn page " + $script:PageInfo[$pn][0]).ToLower() })
+    }
+    $script:SearchIndex = @($idx)
+}
+function Hide-Search { if ($searchList.Visible) { $searchList.Visible = $false } }
+function Update-Search {
+    $q = $searchBox.Text.Trim().ToLower()
+    if (-not $q) { Hide-Search; return }
+    $words = @($q -split '\s+' | Where-Object { $_ })
+    $hits = @()
+    foreach ($e in $script:SearchIndex) {
+        $all = $true
+        foreach ($wd in $words) { if (-not $e.Text.Contains($wd)) { $all = $false; break } }
+        if ($all) {
+            $rank = 2
+            if ($e.Name.ToLower().StartsWith($q)) { $rank = 0 } elseif ($e.Name.ToLower().Contains($q)) { $rank = 1 }
+            $hits += [pscustomobject]@{ E = $e; R = $rank }
+        }
+    }
+    $script:SearchHits = @($hits | Sort-Object R, @{ Expression = { $_.E.Name } } | Select-Object -First 9 | ForEach-Object { $_.E })
+    $searchList.BeginUpdate()
+    $searchList.Items.Clear()
+    if ($script:SearchHits.Count -eq 0) { [void]$searchList.Items.Add('  No matches') }
+    foreach ($e in $script:SearchHits) {
+        $where = switch ($e.Kind) { 'test' { 'Check - tick the test' } 'page' { 'Go to page' } default { if ($e.Page) { "$($e.Page)" } else { 'Main' } } }
+        [void]$searchList.Items.Add(("  {0}     -  {1}" -f $e.Name.TrimEnd('.'), $where))
+    }
+    $searchList.EndUpdate()
+    $pt = $form.PointToClient($searchCard.PointToScreen((New-Object System.Drawing.Point(0, 0))))
+    $rows = [math]::Max(1, $searchList.Items.Count)
+    $searchList.SetBounds($pt.X, $pt.Y + $searchCard.Height + 4, [math]::Max(360, $searchCard.Width), $searchList.ItemHeight * $rows + 6)
+    $searchList.Visible = $true
+    $searchList.BringToFront()
+    if ($script:SearchHits.Count -gt 0) { $searchList.SelectedIndex = 0 }
+}
+function Invoke-SearchHit([int]$Index) {
+    if ($Index -lt 0 -or $Index -ge $script:SearchHits.Count) { return }
+    $e = $script:SearchHits[$Index]
+    Hide-Search
+    $searchBox.Text = ''
+    switch ($e.Kind) {
+        'test' {
+            Select-Page 'Check'
+            $e.Ref.Checked = $true
+            $tabCheck.ScrollControlIntoView($e.Ref)
+            [void]$e.Ref.Focus()
+            Set-Status "Ticked '$($e.Name)' - click Run checkup when ready."
+        }
+        'page' { Select-Page $e.Page }
+        default {
+            if ($e.Page) { Select-Page $e.Page }
+            [void](Invoke-UiAction $e.Name)
+        }
+    }
+}
+$searchBox.Add_TextChanged({ Update-Search })
+$searchBox.Add_KeyDown({
+    if ($_.KeyCode -eq 'Down' -and $searchList.Visible -and $script:SearchHits.Count -gt 0) {
+        $searchList.SelectedIndex = [math]::Min($searchList.Items.Count - 1, [math]::Max(0, $searchList.SelectedIndex))
+        [void]$searchList.Focus(); $_.Handled = $true
+    } elseif ($_.KeyCode -eq 'Enter') {
+        $i = 0; if ($searchList.SelectedIndex -ge 0) { $i = $searchList.SelectedIndex }
+        Invoke-SearchHit $i; $_.Handled = $true; $_.SuppressKeyPress = $true
+    } elseif ($_.KeyCode -eq 'Escape') {
+        $searchBox.Text = ''; Hide-Search; [void]$out.Focus(); $_.Handled = $true; $_.SuppressKeyPress = $true
+    }
+})
+$searchList.Add_KeyDown({
+    if ($_.KeyCode -eq 'Enter') { Invoke-SearchHit $searchList.SelectedIndex; $_.Handled = $true; $_.SuppressKeyPress = $true }
+    elseif ($_.KeyCode -eq 'Escape') { Hide-Search; [void]$searchBox.Focus(); $_.Handled = $true }
+    elseif ($_.KeyCode -eq 'Up' -and $searchList.SelectedIndex -le 0) { [void]$searchBox.Focus(); $_.Handled = $true }
+})
+$searchList.Add_MouseClick({ Invoke-SearchHit $searchList.IndexFromPoint($_.Location) })
+$searchHideTimer = New-Object System.Windows.Forms.Timer
+$searchHideTimer.Interval = 200
+$searchHideTimer.Add_Tick({ $searchHideTimer.Stop(); if (-not $searchList.Focused -and -not $searchBox.Focused) { Hide-Search } })
+$searchBox.Add_Leave({ $searchHideTimer.Start() })
+$searchList.Add_Leave({ $searchHideTimer.Start() })
+$form.Add_KeyDown({
+    if ($_.Control -and ($_.KeyCode -eq 'K' -or $_.KeyCode -eq 'F')) {
+        if ($searchCard.Enabled) { [void]$searchBox.Focus(); $searchBox.SelectAll() }
+        $_.Handled = $true; $_.SuppressKeyPress = $true
+    }
+})
+
+# ---------------------------------------------------------------- whole-window layout
+$layoutBody = {
+    $cw = $form.ClientSize.Width; $ch = $form.ClientSize.Height
     & $layoutHeader
+    $tbH = 48
+    $taskBar.SetBounds(0, $ch - $tbH, $cw, $tbH)
+    $navW = 88
+    $nav.SetBounds(0, 76, $navW, $ch - 76 - $tbH)
+    $x0 = $navW + 16
+    $stepCard.SetBounds($x0, 76 + 14, $cw - $x0 - 16, 62)
+    $stepBar.SetBounds(4, 4, $stepCard.Width - 8, 54)
+    $top = $stepCard.Bottom + 12
+    $bottom = $ch - $tbH - 12
+    $lw = 316
+    $leftCard.SetBounds($x0, $top, $lw, $bottom - $top)
+    $rightCard.SetBounds($x0 + $lw + 16, $top, $cw - $x0 - $lw - 32, $bottom - $top)
+    & $layoutLeft
+    & $layoutRight
+    & $layoutTask
+    if ($sidePanel.Visible) { $sidePanel.Left = $cw - 16 - $sidePanel.Width - 8 }
+    Hide-Search
 }
 $form.Add_Resize({ & $layoutBody; $form.Invalidate($true) })
 
@@ -4942,6 +5868,8 @@ function Clear-Results {
     $chipHealth.Visible = $false
     if ($out.Filter) { Set-ResultFilter $out.Filter }
     $out.Clear()
+    $foldLink.Text = 'Collapse all'
+    & $layoutRight
     $script:Cnt = @{ F = 0; W = 0; P = 0; X = 0 }
     Update-Chips
 }
@@ -4966,7 +5894,7 @@ function Update-NetStatus {
 function Assert-Online([string]$What) {
     Update-NetStatus
     if ($script:Online) { return $true }
-    [void][System.Windows.Forms.MessageBox]::Show("This PC is not connected to the internet.`r`n`r`nConnect to Wi-Fi or plug in a network cable to $What.", 'Electronic Fix - Offline', 'OK', 'Warning')
+    [void]$script:Ask.Show("This PC is not connected to the internet.`r`n`r`nConnect to Wi-Fi or plug in a network cable to $What.", 'Electronic Fix - Offline', 'OK', 'Warning')
     return $false
 }
 $monTimer = New-Object System.Windows.Forms.Timer
@@ -4977,92 +5905,135 @@ $netTimer = New-Object System.Windows.Forms.Timer
 $netTimer.Interval = 6000
 $netTimer.Add_Tick({ Update-NetStatus })
 
-# ---------------------------------------------------------------- actions
-$copyBtn.Add_Click({
+# ---------------------------------------------------------------- main actions
+function Invoke-RowActionUi([string]$Key) {
+    if ($script:BusyDepth -gt 0) { Set-Status "Please wait - $($script:BusyName) is still running (or press Cancel)."; return }
+    Start-Busy 'Fix from results'
+    try { Invoke-RowAction $Key }
+    catch {
+        if ("$($_.Exception.Message)" -match 'Cancelled') { Add-FixEntry WARN 'Fix - cancelled' } else { Add-FixEntry WARN "Fix error: $($_.Exception.Message)" }
+    }
+    finally { End-Busy }
+}
+
+function Invoke-CopyNotes {
     if ($script:Report.Count -eq 0 -and $script:HwResults.Count -eq 0 -and $script:FixLog.Count -eq 0) { Set-Status 'Nothing to copy yet.'; return }
     try { [System.Windows.Forms.Clipboard]::SetText((Get-TextSummary)); Set-Status 'Notes copied - paste them into your repair notes.' }
     catch { Set-Status "Could not copy: $($_.Exception.Message)" }
-})
+}
 
-$runBtn.Add_Click({
+function Invoke-Checkup {
     $selected = @($boxes | Where-Object { $_.Checked })
-    if ($selected.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Pick at least one test.', 'PC Checkup'); return }
+    if ($selected.Count -eq 0) { [void]$script:Ask.Show('Pick at least one test on the Check page.', 'PC Checkup'); Select-Page 'Check'; return }
+    Start-Busy 'Checkup'
+    $script:InCheckup = $true
     $runBtn.Enabled = $false; $saveBtn.Enabled = $false; $newBtn.Enabled = $false
-    Clear-Results; $script:Report.Clear(); $script:Compare.Clear(); $script:Metrics.Clear()
-    $script:BatteryReportHtml = $null; $script:LastHead = ''; $script:Facts = @{}
-    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        Clear-Results; $script:Report.Clear(); $script:Compare.Clear(); $script:Metrics.Clear()
+        $script:BatteryReportHtml = $null; $script:LastHead = ''; $script:Facts = @{}
+        $sw = [Diagnostics.Stopwatch]::StartNew()
 
-    $visit = 'Check-in'
-    if ($rbOut.Checked) { $visit = 'Pickup' }
-    if ($rbRefurb.Checked) { $visit = 'Refurb' }
-    Write-Result HEAD ("Checkup - {0} - {1} - {2}" -f $env:COMPUTERNAME, $visit, (Get-Date -Format 'MMM d, yyyy h:mm tt'))
-    if ($ticketBox.Text.Trim()) { Write-Result INFO "Ticket #: $($ticketBox.Text.Trim())" }
-    if (-not $script:IsAdmin) { Write-Result WARN 'Not running as Administrator - some checks are limited. Use Run-Checkup.bat.' }
-    if (-not $script:Online) { Write-Result WARN 'Offline - the speed test and virus definition checks will be skipped or fail' }
+        $visit = 'Check-in'
+        if ($rbOut.Checked) { $visit = 'Pickup' }
+        if ($rbRefurb.Checked) { $visit = 'Refurb' }
+        Write-Result HEAD ("Checkup - {0} - {1} - {2}" -f $env:COMPUTERNAME, $visit, (Get-Date -Format 'MMM d, yyyy h:mm tt'))
+        if ($ticketBox.Text.Trim()) { Write-Result INFO "Ticket #: $($ticketBox.Text.Trim())" }
+        if (-not $script:IsAdmin) { Write-Result WARN 'Not running as Administrator - some checks are limited. Use Run-Checkup.bat.' }
+        if (-not $script:Online) { Write-Result WARN 'Offline - the speed test and virus definition checks will be skipped or fail' }
 
-    $progress.Maximum = $selected.Count
-    $progress.Value = 0
-    foreach ($cb in $selected) {
-        Set-Status "Running: $($cb.Text)..."
-        try { & $cb.Tag }
-        catch { Write-Result WARN "$($cb.Text) check hit an error: $($_.Exception.Message)" }
-        $progress.Value += 1
+        $progress.Busy = $false
+        $progress.Maximum = $selected.Count
+        $progress.Value = 0
+        $done = 0
+        foreach ($cb in $selected) {
+            if ($script:CancelReq) { Write-Result WARN "Checkup cancelled - $($selected.Count - $done) test(s) skipped"; break }
+            Set-Status "Running: $($cb.Text)..."
+            try { & $cb.Tag }
+            catch { Write-Result WARN "$($cb.Text) check hit an error: $($_.Exception.Message)" }
+            $done++
+            $progress.Value = $done
+        }
+
+        $fails = @($script:Report | Where-Object { $_.Status -eq 'FAIL' }).Count
+        $warns = @($script:Report | Where-Object { $_.Status -eq 'WARN' }).Count
+        Set-Metric 'Problems found' $fails 'lower'
+        Set-Metric 'Warnings' $warns 'lower'
+        $script:HealthScore = Get-HealthScore
+        Set-Metric 'PC Health Score' $script:HealthScore 'higher'
+        Update-HealthChip
+
+        if ($rbOut.Checked) { Compare-Snapshot }
+
+        Write-Result HEAD 'Summary'
+        if ($fails -eq 0 -and $warns -eq 0) { Write-Result INFO 'Everything checked out!' }
+        else { Write-Result INFO "$fails problem(s) and $warns item(s) to check" }
+        Write-Result INFO ("PC Health Score: {0}/100 ({1})" -f $script:HealthScore, (Get-HealthWord $script:HealthScore))
+        if ($rbIn.Checked) { Save-Snapshot }
+
+        if ($script:HwResults.Count -gt 0) {
+            Write-Line HEAD 'Hardware Tests'
+            foreach ($h in $script:HwResults) { Write-Line $h.Status $h.Text }
+        }
+        if ($script:FixLog.Count -gt 0) {
+            Write-Line HEAD 'Work Performed'
+            foreach ($x in $script:FixLog) { Write-Line $x.Status $x.Text $x.Action }
+        }
+        $safe = @(Get-SafeActionsFound)
+        if ($safe.Count -gt 0) {
+            Write-Line HEAD 'Quick fixes'
+            Write-Line INFO "Safe fixes ready: $($safe.Count) - click to fix them all" 'fixall'
+        }
+        Write-Suggestions
+        if ($rbOut.Checked) { $script:StepDone[2] = $true } else { $script:StepDone[0] = $true }
+        Update-Steps
+        if ($script:CancelReq) { Set-Status 'Checkup stopped early.' }
+        elseif ($rbOut.Checked) { Set-Status ("Re-check done in {0:m\:ss} - before / after is in the results. Next: Save reports." -f $sw.Elapsed) }
+        else { Set-Status ("Done - {0} tests in {1:m\:ss}. Next: fixes, then Re-check." -f $selected.Count, $sw.Elapsed) }
+    } finally {
+        $script:InCheckup = $false
+        $runBtn.Enabled = $true; $saveBtn.Enabled = $true; $newBtn.Enabled = $true
+        End-Busy
     }
+}
 
-    $fails = @($script:Report | Where-Object { $_.Status -eq 'FAIL' }).Count
-    $warns = @($script:Report | Where-Object { $_.Status -eq 'WARN' }).Count
-    Set-Metric 'Problems found' $fails 'lower'
-    Set-Metric 'Warnings' $warns 'lower'
-    $script:HealthScore = Get-HealthScore
-    Set-Metric 'PC Health Score' $script:HealthScore 'higher'
-    Update-HealthChip
-
-    if ($rbOut.Checked) { Compare-Snapshot }
-
-    Write-Result HEAD 'Summary'
-    if ($fails -eq 0 -and $warns -eq 0) { Write-Result INFO 'Everything checked out!' }
-    else { Write-Result INFO "$fails problem(s) and $warns item(s) to check" }
-    Write-Result INFO ("PC Health Score: {0}/100 ({1})" -f $script:HealthScore, (Get-HealthWord $script:HealthScore))
-    if ($rbIn.Checked) { Save-Snapshot }
-
-    if ($script:HwResults.Count -gt 0) {
-        Write-Line HEAD 'Hardware Tests'
-        foreach ($h in $script:HwResults) { Write-Line $h.Status $h.Text }
-    }
-    if ($script:FixLog.Count -gt 0) {
-        Write-Line HEAD 'Work Performed'
-        foreach ($x in $script:FixLog) { Write-Line $x.Status $x.Text $x.Action }
-    }
-    $safe = @(Get-SafeActionsFound)
-    if ($safe.Count -gt 0) {
-        Write-Line HEAD 'Quick fixes'
-        Write-Line INFO "Safe fixes ready: $($safe.Count) - click to fix them all" 'fixall'
-    }
-    Write-Suggestions
-    Set-Status ("Done - {0} tests in {1:m\:ss}. Click Save reports to keep a copy." -f $selected.Count, $sw.Elapsed)
-    $runBtn.Enabled = $true; $saveBtn.Enabled = $true; $newBtn.Enabled = $true
-})
-
-$saveBtn.Add_Click({
+function Invoke-SaveReports {
     if ($script:Report.Count -eq 0 -and $script:HwResults.Count -eq 0 -and $script:FixLog.Count -eq 0) {
-        [void][System.Windows.Forms.MessageBox]::Show('Nothing to save yet - run a checkup or a test first.', 'PC Checkup'); return
+        [void]$script:Ask.Show('Nothing to save yet - run a checkup or a test first.', 'PC Checkup'); return
     }
-    try { Save-Reports }
-    catch { [void][System.Windows.Forms.MessageBox]::Show("Could not save the reports: $($_.Exception.Message)", 'PC Checkup') }
-})
+    try { Save-Reports; $script:StepDone[3] = $true; Update-Steps }
+    catch { [void]$script:Ask.Show("Could not save the reports: $($_.Exception.Message)", 'PC Checkup', 'OK', 'Warning') }
+}
 
-$newBtn.Add_Click({
-    $r = [System.Windows.Forms.MessageBox]::Show('Clear everything and start a new customer?', 'PC Checkup', 'YesNo')
+function Invoke-NewCustomer {
+    $r = $script:Ask.Show('Clear everything and start a new customer?', 'PC Checkup', 'YesNo')
     if ("$r" -ne 'Yes') { return }
     $ticketBox.Text = ''
     Set-Mode $rbIn
     $script:Report.Clear(); $script:HwResults.Clear(); $script:FixLog.Clear(); $script:Compare.Clear(); $script:Metrics.Clear()
     $script:BatteryReportHtml = $null; $script:LastHead = ''; $script:Model = ''
     $script:Facts = @{}; $script:CustomerName = ''; $script:TicketDevice = ''; $customerLabel.Text = ''
+    $script:StepDone = @($false, $false, $false, $false); Update-Steps
+    foreach ($c in $script:MalwareChecks) { $c.Checked = $false }
     Clear-Results
     Show-Welcome
     $progress.Value = 0
+    Select-Page 'Check'
     Set-Status 'Ready.'
+}
+
+$stepBar.Add_StepClicked({
+    switch ($stepBar.ClickedIndex) {
+        0 { if (-not $rbRefurb.Checked) { Set-Mode $rbIn }; Select-Page 'Check'; Set-Status 'Tick the tests, then click Run checkup.' }
+        1 { Select-Page 'Fix' }
+        2 {
+            Set-Mode $rbOut
+            Select-Page 'Check'
+            if ($script:BusyDepth -gt 0) { return }
+            $r = $script:Ask.Show("Run the checkup again now as a Pickup?`r`n`r`nThe results will show before / after for this computer.", 'Re-check', 'YesNo', 'Question')
+            if ("$r" -eq 'Yes') { [void](Invoke-UiAction 'Run checkup') }
+        }
+        3 { [void](Invoke-UiAction 'Save reports') }
+    }
 })
 
 function Show-Welcome {
@@ -5072,21 +6043,28 @@ function Show-Welcome {
         $out.AddRow('INFO', 'Serviced by Electronic Fix before', $rec)
     }
     $out.AddHeader('Getting started')
-    $out.AddRow('INFO', 'Step 1', 'Pick Check-in, Pickup or Refurb')
-    $out.AddRow('INFO', 'Step 2', 'Tests: tick what to check, then Run checkup')
-    $out.AddRow('INFO', 'Step 3', 'Hardware: keyboard, screen, camera, speakers, USB, touch, stress')
-    $out.AddRow('INFO', 'Step 4', 'Fixes: make a restore point first, then any fixes')
-    $out.AddRow('INFO', 'Step 5', 'Save reports makes the customer and technician reports')
+    $out.AddRow('INFO', '1. Diagnose', 'Check page: pick Check-in, tick the tests, Run checkup')
+    $out.AddRow('INFO', '2. Fix', 'Fix page: make a restore point first, then the fixes')
+    $out.AddRow('INFO', '3. Re-check', 'Click Re-check at the top to see before / after')
+    $out.AddRow('INFO', '4. Report', 'Click Report at the top to save both reports')
+    $out.AddRow('INFO', 'Find any tool fast', 'Press Ctrl+K and type, for example "driver" or "battery"')
     if (-not $script:IsAdmin) { $out.AddRow('WARN', 'Not running as Administrator', 'Start the tool with Run-Checkup.bat for full results') }
 }
 
-Show-Page 'Tests'
+Update-Steps
 Set-Mode $rbIn
 & $layoutBody
+Build-FixPage
+Build-ToolsPage
+Build-HardwarePage
+Build-MalwarePage
+Build-SearchIndex
+Select-Page 'Check'
 Show-Welcome
 $form.Add_Shown({
     $form.Activate()
     & $layoutBody
+    try { [EFShell]::SetCue($searchBox, 'Search tools and tests   (Ctrl+K)') } catch {}
     Update-NetStatus
     $netTimer.Start()
     $monTimer.Start()
@@ -5094,5 +6072,5 @@ $form.Add_Shown({
         try { Invoke-ToolUpdateCheck $false } catch {}
     }
 })
-$form.Add_FormClosed({ $netTimer.Stop(); $monTimer.Stop() })
+$form.Add_FormClosed({ $netTimer.Stop(); $monTimer.Stop(); $script:CancelReq = $true })
 [void]$form.ShowDialog()
