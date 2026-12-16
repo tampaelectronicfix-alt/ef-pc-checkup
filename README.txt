@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v8.2
+ELECTRONIC FIX - PC CHECKUP  v8.3
 ==================================
 
 HOW TO RUN
@@ -135,3 +135,5 @@ THIRD-PARTY TOOLS
 Malwarebytes AdwCleaner is made by Malwarebytes, not Electronic Fix. This tool does
 not include, download, run or control it - the Malware scan menu only opens the
 official Malwarebytes page. Use AdwCleaner under Malwarebytes' own license agreement.
+RKill is made by BleepingComputer, not Electronic Fix. It is not included, downloaded
+or run by this tool - the menu only opens BleepingComputer's official RKill page.

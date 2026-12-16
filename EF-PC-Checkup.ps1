@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v8.2
+    Electronic Fix - PC Checkup  v8.3
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -431,7 +431,7 @@ public static class EFShell {
     exit
 }
 
-$script:Version = '8.2'
+$script:Version = '8.3'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -2464,7 +2464,7 @@ function Show-MalwareScan {
     }
     $f = New-Object System.Windows.Forms.Form
     $f.Text = 'Electronic Fix - Malware scan'
-    $f.Size = New-Object System.Drawing.Size(460, 404)
+    $f.Size = New-Object System.Drawing.Size(460, 456)
     $f.StartPosition = 'CenterScreen'
     $f.BackColor = [System.Drawing.Color]::White
     $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
@@ -2483,7 +2483,8 @@ function Show-MalwareScan {
     & $mk '  Offline scan (restarts the PC - for stubborn infections)' 118 'offline'
     & $mk '  Microsoft Safety Scanner (second opinion)' 170 'safety'
     & $mk '  Malwarebytes AdwCleaner - open official download page' 222 'adw'
-    & $mk '  Cancel' 294 ''
+    & $mk '  RKill (BleepingComputer) - open official download page' 274 'rkill'
+    & $mk '  Cancel' 346 ''
     [void]$f.ShowDialog()
     switch ($state.Choice) {
         'quick' {
@@ -2515,7 +2516,21 @@ function Show-MalwareScan {
         }
         'safety' { Invoke-SafetyScanner }
         'adw'    { Open-AdwCleanerPage }
+        'rkill'  { Open-RKillPage }
     }
+}
+
+# RKill is BleepingComputer's software. Its terms forbid bundling it with or having it
+# downloaded automatically by any application, so this tool only opens the official page.
+function Open-RKillPage {
+    $msg = "RKill stops malware that is running right now, so scanners like Defender, Safety Scanner or AdwCleaner can do their job. Run it first, then scan straight away without restarting.`r`n`r`n" +
+        "It is made by BleepingComputer, not Electronic Fix, and is used under BleepingComputer's own terms. " +
+        "This tool only opens the official download page - download it and run it yourself.`r`n`r`n" +
+        "Open the official RKill page now?"
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, 'RKill', 'YesNo', 'Information')
+    if ("$r" -ne 'Yes') { return }
+    Start-Process 'https://www.bleepingcomputer.com/download/rkill/'
+    Add-FixEntry INFO 'RKill - official download page opened (run separately by the tech)'
 }
 
 # AdwCleaner is Malwarebytes' software under its own license. This tool does NOT
