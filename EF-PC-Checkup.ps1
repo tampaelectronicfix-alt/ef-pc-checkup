@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v7.1
+    Electronic Fix - PC Checkup  v8.0
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -31,6 +31,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
 
 public static class EFDraw {
     public static GraphicsPath Round(RectangleF r, float rad) {
@@ -410,13 +411,20 @@ public class EFResultList : Panel {
         }
     }
 }
+
+// Keeps the screen and PC awake during the battery drain test
+public static class EFPower {
+    [DllImport("kernel32.dll")]
+    static extern uint SetThreadExecutionState(uint flags);
+    public static void KeepAwake(bool on) { SetThreadExecutionState(on ? 0x80000003u : 0x80000000u); }
+}
 '@ -ReferencedAssemblies System.Windows.Forms, System.Drawing -ErrorAction Stop
 } catch {
     [void][System.Windows.Forms.MessageBox]::Show("The tool's display parts failed to load:`r`n`r`n$($_.Exception.Message)", 'Electronic Fix - PC Checkup')
     exit
 }
 
-$script:Version = '7.1'
+$script:Version = '8.0'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -702,7 +710,7 @@ function Test-Drivers {
 function Test-Network {
     Write-Result HEAD 'Network & Internet Speed'
     $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
-    if ($adapters.Count -eq 0) { Write-Result FAIL 'No network adapter is connected'; return }
+    if ($adapters.Count -eq 0) { Write-Result FAIL 'No network adapter is connected' 'nettrouble'; return }
     foreach ($a in $adapters) {
         Write-Result INFO ("Adapter:   {0} ({1}) - link {2}" -f $a.Name, $a.InterfaceDescription, $a.LinkSpeed)
     }
@@ -732,7 +740,7 @@ function Test-Network {
         } catch { $lost++ }
         [System.Windows.Forms.Application]::DoEvents()
     }
-    if ($times.Count -eq 0) { Write-Result FAIL 'No internet connection (ping to 1.1.1.1 failed)'; return }
+    if ($times.Count -eq 0) { Write-Result FAIL 'No internet connection (ping to 1.1.1.1 failed)' 'nettrouble'; return }
     $avg = [math]::Round(($times | Measure-Object -Average).Average)
     Set-Metric 'Ping (ms)' $avg 'lower'
     if ($avg -gt 100) { Write-Result WARN "Ping: $avg ms (high)" } else { Write-Result PASS "Ping: $avg ms" }
@@ -2030,7 +2038,7 @@ function Get-Suggestions {
     if ($f['RamGB'] -and $f['RamGB'] -lt 7.5) { & $add 'RAM upgrade to 16 GB' "Only $($f['RamGB']) GB of memory" }
     if ($null -ne $f['BatteryHealth'] -and $f['BatteryHealth'] -lt 80) { & $add 'Battery replacement' "Battery holds $($f['BatteryHealth'])% of its original charge" }
     if ($f['MaxTemp'] -and $f['MaxTemp'] -ge 85) { & $add 'Internal cleaning + thermal paste' "Running hot ($($f['MaxTemp']) C)" }
-    if ($f['Remote'] -or $f['Unwanted'] -ge 3) { & $add 'Virus and malware removal' 'Unwanted or risky programs found' }
+    if ($f['Remote'] -or $f['Unwanted'] -ge 3 -or $f['Persistence'] -gt 0) { & $add 'Virus and malware removal' 'Unwanted or risky programs found' }
     if ($f['NotActivated']) { & $add 'Windows license / activation' 'Windows is not activated' }
     if ($f['DriverProblems'] -gt 0) { & $add 'Driver installation' "$($f['DriverProblems']) device(s) missing drivers" }
     if ($f['GpuCrash'] -ge 3) { & $add 'Graphics card / GPU repair' 'Display driver crashes or GPU reset under load' }
@@ -2411,7 +2419,7 @@ function Get-BrowserExtensions {
                 try {
                     $m = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json
                     $n = Get-ExtName $ver.FullName ([string]$m.name)
-                    if ($n) { $out += [pscustomobject]@{ Browser = $b.N; Name = $n } }
+                    if ($n) { $out += [pscustomobject]@{ Browser = $b.N; Name = $n; Id = $ext.Name; Dir = $ext.FullName } }
                 } catch {}
             }
         }
@@ -2421,7 +2429,7 @@ function Get-BrowserExtensions {
         if (Test-Path -LiteralPath $ej) {
             try {
                 $j = Get-Content -LiteralPath $ej -Raw | ConvertFrom-Json
-                foreach ($a in @($j.addons)) { if ($a.location -eq 'app-profile' -and $a.defaultLocale.name) { $out += [pscustomobject]@{ Browser = 'Firefox'; Name = [string]$a.defaultLocale.name } } }
+                foreach ($a in @($j.addons)) { if ($a.location -eq 'app-profile' -and $a.defaultLocale.name) { $out += [pscustomobject]@{ Browser = 'Firefox'; Name = [string]$a.defaultLocale.name; Id = [string]$a.id; Dir = [string]$a.path } } }
             } catch {}
         }
     }
@@ -2435,7 +2443,7 @@ function Write-BrowserExtensions {
     $builtin = 'Chrome Web Store Payments|Google Docs Offline|Edge relevant text changes|Microsoft Clipboard Extension|Google Translate|Slides|Docs|Sheets'
     foreach ($e in $exts) {
         if ($e.Name -match $builtin) { continue }
-        if ($e.Name -match $bad) { Write-Result WARN "$($e.Browser) extension: $($e.Name) - often adware" 'browsers' }
+        if ($e.Name -match $bad) { Write-Result WARN "$($e.Browser) extension: $($e.Name) - often adware" 'extensions' }
         else { Write-Result INFO "$($e.Browser) extension: $($e.Name)" }
     }
 }
@@ -2443,12 +2451,13 @@ function Write-BrowserExtensions {
 function Show-MalwareScan {
     try { $mp = Get-MpComputerStatus -ErrorAction Stop } catch { $mp = $null }
     if (-not $mp -or -not $mp.AntivirusEnabled) {
-        [void][System.Windows.Forms.MessageBox]::Show('Microsoft Defender is not the active antivirus on this PC (another antivirus is installed or Defender is off). Use that antivirus to scan, or remove it first.', 'Malware scan')
+        $r0 = [System.Windows.Forms.MessageBox]::Show("Microsoft Defender is not the active antivirus on this PC.`r`n`r`nRun Microsoft Safety Scanner instead (works alongside any antivirus)?", 'Malware scan', 'YesNo')
+        if ("$r0" -eq 'Yes') { Invoke-SafetyScanner }
         return
     }
     $f = New-Object System.Windows.Forms.Form
     $f.Text = 'Electronic Fix - Malware scan'
-    $f.Size = New-Object System.Drawing.Size(460, 300)
+    $f.Size = New-Object System.Drawing.Size(460, 352)
     $f.StartPosition = 'CenterScreen'
     $f.BackColor = [System.Drawing.Color]::White
     $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
@@ -2465,7 +2474,8 @@ function Show-MalwareScan {
     & $mk '  Quick scan (5-15 min, results logged here)' 14 'quick'
     & $mk '  Full scan (opens in its own window, can take hours)' 66 'full'
     & $mk '  Offline scan (restarts the PC - for stubborn infections)' 118 'offline'
-    & $mk '  Cancel' 190 ''
+    & $mk '  Microsoft Safety Scanner (second opinion)' 170 'safety'
+    & $mk '  Cancel' 242 ''
     [void]$f.ShowDialog()
     switch ($state.Choice) {
         'quick' {
@@ -2495,6 +2505,7 @@ function Show-MalwareScan {
             $r = [System.Windows.Forms.MessageBox]::Show("The PC will restart within a minute and scan for about 15 minutes before Windows loads.`r`n`r`nSave the reports first! Continue?", 'Offline scan', 'YesNo', 'Warning')
             if ("$r" -eq 'Yes') { Add-FixEntry FIX 'Malware scan - Defender offline scan scheduled (PC restarts)'; Start-MpWDOScan }
         }
+        'safety' { Invoke-SafetyScanner }
     }
 }
 
@@ -3547,6 +3558,13 @@ function Invoke-RowAction([string]$Key, [switch]$NoConfirm) {
             'activation' { Start-Process 'ms-settings:activation'; return }
             'bsod'       { Show-BsodExplainer; return }
             'fixall'     { Invoke-FixAllSafe; return }
+            'nettrouble' { Invoke-NetTroubleshooter; return }
+            'renew'      { Invoke-RenewIp; return }
+            'dnsfast'    { if (Confirm-Fix 'Switch this PC to Cloudflare DNS (1.1.1.1)?') { Add-FixEntry FIX (Set-FastDns $true) }; return }
+            'netreset'   { & $FixNetwork; return }
+            'persist'    { Show-PersistenceCleanup; return }
+            'extensions' { Show-ExtensionRemover; return }
+            'safety'     { Invoke-SafetyScanner; return }
             'winold'     { if ($NoConfirm -or (Confirm-Fix "Remove the old Windows install and update leftovers?`r`n`r`nOften frees 10-30 GB. You can't go back to the previous Windows version afterwards.")) { Add-FixEntry FIX (Invoke-WinOldCleanup) }; return }
             'powerplan'  { & $FixPower; return }
         }
@@ -3604,6 +3622,589 @@ function Update-LiveMonitor {
     } catch {}
 }
 
+# ================================================================== NETWORK TROUBLESHOOTER
+function Test-PingHost([string]$Target, [int]$Tries = 3) {
+    $p = New-Object System.Net.NetworkInformation.Ping
+    for ($i = 0; $i -lt $Tries; $i++) {
+        try { $r = $p.Send($Target, 1000); if ($r.Status -eq 'Success') { return [int]$r.RoundtripTime } } catch {}
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    return $null
+}
+
+function Invoke-NetTroubleshooter {
+    Write-Result HEAD 'Network Troubleshooter'
+    Set-Status 'Network troubleshooter running...'
+    $verdict = { param($st, $text, $act) Write-Result $st "Result: $text" $act; Set-Status 'Network troubleshooter finished.' }
+
+    $ad = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+    if ($ad.Count -eq 0) {
+        Write-Result FAIL 'Step 1 - Network adapter: nothing connected' 'netreset'
+        & $verdict FAIL 'No connection - turn Wi-Fi on (check airplane mode and any Wi-Fi switch or key) or plug in a cable' ''
+        return
+    }
+    $a = $ad[0]
+    Write-Result PASS "Step 1 - Network adapter: $($a.Name) connected ($($a.LinkSpeed))"
+
+    $ip = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $ip -or $ip.IPAddress -like '169.254.*') {
+        Write-Result FAIL 'Step 2 - IP address: the router did not give this PC an address' 'renew'
+        & $verdict FAIL 'The router is not handing out an address - renew the IP; if that fails, restart the router' 'renew'
+        return
+    }
+    Write-Result PASS "Step 2 - IP address: $($ip.IPAddress)"
+
+    $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).NextHop
+    $gwMs = $null
+    if ($gw) { $gwMs = Test-PingHost $gw }
+    $netMs = Test-PingHost '1.1.1.1'
+    if ($null -eq $netMs) { $netMs = Test-PingHost '8.8.8.8' }
+
+    if (-not $gw) {
+        Write-Result FAIL 'Step 3 - Router: no router address' 'renew'
+        & $verdict FAIL 'This PC has no route to the router - renew the IP or reset the network' 'netreset'
+        return
+    }
+    if ($null -eq $gwMs -and $null -eq $netMs) {
+        Write-Result FAIL "Step 3 - Router ($gw): not answering" 'netreset'
+        & $verdict FAIL "Can't reach the router - weak Wi-Fi, a bad cable, or the router needs a restart" 'netreset'
+        return
+    }
+    if ($null -eq $gwMs) { Write-Result INFO "Step 3 - Router ($gw): does not answer pings, but traffic gets through" }
+    else { Write-Result PASS "Step 3 - Router ($gw): answering in $gwMs ms" }
+
+    if ($null -eq $netMs) {
+        Write-Result FAIL 'Step 4 - Internet: no reply from the internet'
+        & $verdict FAIL 'The router works but there is no internet - restart the modem/router, or call the internet provider' ''
+        return
+    }
+    Write-Result PASS "Step 4 - Internet: reachable in $netMs ms"
+
+    try { [void][System.Net.Dns]::GetHostAddresses('www.microsoft.com'); Write-Result PASS 'Step 5 - DNS: website names are resolving' }
+    catch {
+        Write-Result FAIL 'Step 5 - DNS: website names are not resolving' 'dnsfast'
+        & $verdict FAIL 'Internet works but DNS is broken - switch to Cloudflare DNS' 'dnsfast'
+        return
+    }
+
+    $web = $false
+    try {
+        $wc = New-Object System.Net.WebClient
+        $t = $wc.DownloadString('http://www.msftconnecttest.com/connecttest.txt')
+        $req = [System.Net.WebRequest]::Create('https://www.microsoft.com'); $req.Method = 'HEAD'; $req.Timeout = 8000
+        $resp = $req.GetResponse(); $resp.Close()
+        $web = ($t -match 'Microsoft Connect Test')
+    } catch {}
+    if (-not $web) {
+        $px = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($px -and $px.ProxyEnable -eq 1) {
+            Write-Result FAIL 'Step 6 - Websites: blocked by a proxy setting' 'proxy'
+            & $verdict FAIL 'A proxy setting is blocking websites - remove it' 'proxy'
+        } else {
+            Write-Result FAIL 'Step 6 - Websites: secure sites will not load' 'time'
+            & $verdict FAIL 'Secure websites fail - usually a wrong clock, or security software / a hotel or captive Wi-Fi login page' 'time'
+        }
+        return
+    }
+    Write-Result PASS 'Step 6 - Websites: loading normally'
+    & $verdict PASS 'The network works end to end. If it still feels slow, run the Network and speed test' ''
+}
+
+function Invoke-RenewIp {
+    if (-not (Confirm-Fix "Renew this PC's IP address?`r`n`r`nThe connection drops for a few seconds.")) { return }
+    Set-Status 'Renewing IP address...'
+    [void](Invoke-Hidden 'ipconfig.exe' '/release')
+    [void](Invoke-Hidden 'ipconfig.exe' '/renew')
+    ipconfig /flushdns | Out-Null
+    Add-FixEntry FIX 'IP address renewed'
+}
+
+# ================================================================== DETAILED DRIVE HEALTH
+function Get-SmartAttributes([byte[]]$Data) {
+    $attrs = @{}
+    if (-not $Data) { return $attrs }
+    for ($i = 2; ($i + 12) -le $Data.Length -and $i -lt 362; $i += 12) {
+        $id = [int]$Data[$i]
+        if ($id -eq 0) { continue }
+        $raw = [uint64]0
+        for ($b = 0; $b -lt 6; $b++) { $raw += ([uint64]$Data[$i + 5 + $b]) -shl (8 * $b) }
+        $attrs[$id] = [pscustomobject]@{ Current = [int]$Data[$i + 3]; Raw = $raw }
+    }
+    return $attrs
+}
+
+function Write-SmartAttributes($A) {
+    if ($A.ContainsKey(9)) {
+        $h = [double]($A[9].Raw -band 0xFFFFFFFF)
+        Write-Result INFO ("    Powered on: {0:N0} hours (about {1:N1} years of use)" -f $h, ($h / 8760))
+    }
+    $checks = @(
+        ,@(5, 'Reallocated sectors')
+        ,@(197, 'Sectors waiting to be reallocated')
+        ,@(198, 'Unreadable sectors')
+        ,@(187, 'Reported uncorrectable errors')
+        ,@(199, 'Cable or connection errors (CRC)')
+    )
+    foreach ($c in $checks) {
+        $id = [int]$c[0]
+        if (-not $A.ContainsKey($id)) { continue }
+        $v = [double]($A[$id].Raw -band 0xFFFFFFFFFFFF)
+        $st = 'PASS'; $act = ''
+        switch ($id) {
+            5   { if ($v -gt 50) { $st = 'FAIL' } elseif ($v -gt 0) { $st = 'WARN' } }
+            197 { if ($v -gt 0) { $st = 'FAIL' } }
+            198 { if ($v -gt 0) { $st = 'FAIL' } }
+            187 { if ($v -gt 0) { $st = 'WARN' } }
+            199 { if ($v -gt 0) { $st = 'WARN' } }
+        }
+        $txt = ("    {0}: {1:N0}" -f $c[1], $v)
+        if ($id -eq 199 -and $v -gt 0) { $txt += ' - reseat or replace the drive cable' }
+        if ($st -ne 'PASS' -and $id -ne 199) { $act = 'drive' }
+        if ($st -eq 'FAIL') { $script:Facts['DriveFail'] = $true; $txt += ' - drive is failing, back up now' }
+        Write-Result $st $txt $act
+    }
+    foreach ($lid in 231, 202, 177, 233, 169) {
+        if ($A.ContainsKey($lid)) {
+            $life = [int]$A[$lid].Current
+            if ($life -gt 0 -and $life -le 100) {
+                if ($life -lt 10) { Write-Result FAIL "    SSD life left: about $life% - replace soon" 'drive' }
+                elseif ($life -lt 30) { Write-Result WARN "    SSD life left: about $life%" }
+                else { Write-Result PASS "    SSD life left: about $life%" }
+                break
+            }
+        }
+    }
+    if ($A.ContainsKey(241)) {
+        $tb = [double]$A[241].Raw * 512 / 1e12
+        if ($tb -gt 0 -and $tb -lt 5000) { Write-Result INFO ("    Data written: about {0:N1} TB" -f $tb) }
+    }
+}
+
+function Test-DriveDetail {
+    Write-Result HEAD 'Detailed Drive Health'
+    $any = $false
+    $disks = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue)
+    foreach ($sd in @(Get-CimInstance -Namespace root\wmi -ClassName MSStorageDriver_FailurePredictData -ErrorAction SilentlyContinue)) {
+        $disk = $disks | Where-Object { $_.PNPDeviceID -and $sd.InstanceName -like ($_.PNPDeviceID + '*') } | Select-Object -First 1
+        $name = 'Drive'
+        if ($disk) { $name = $disk.Model }
+        $a = Get-SmartAttributes ([byte[]]$sd.VendorSpecific)
+        if ($a.Count -eq 0) { continue }
+        $any = $true
+        Write-Result INFO "Drive: $name"
+        Write-SmartAttributes $a
+    }
+    foreach ($pd in @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { "$($_.BusType)" -eq 'NVMe' })) {
+        try { $rc = $pd | Get-StorageReliabilityCounter -ErrorAction Stop } catch { continue }
+        $any = $true
+        Write-Result INFO "Drive: $($pd.FriendlyName) (NVMe)"
+        if ($rc.PowerOnHours) { Write-Result INFO ("    Powered on: {0:N0} hours (about {1:N1} years of use)" -f $rc.PowerOnHours, ($rc.PowerOnHours / 8760)) }
+        if ($null -ne $rc.Wear) {
+            $life = 100 - [int]$rc.Wear
+            if ($life -lt 10) { Write-Result FAIL "    SSD life left: about $life% - replace soon" 'drive' }
+            elseif ($life -lt 30) { Write-Result WARN "    SSD life left: about $life%" }
+            else { Write-Result PASS "    SSD life left: about $life%" }
+        }
+        if ($rc.ReadErrorsUncorrected -gt 0) { $script:Facts['DriveFail'] = $true; Write-Result FAIL "    Uncorrectable read errors: $($rc.ReadErrorsUncorrected) - back up now" 'drive' }
+        elseif ($null -ne $rc.ReadErrorsUncorrected) { Write-Result PASS '    Uncorrectable read errors: 0' }
+        if ($rc.TemperatureMax) { Write-Result INFO "    Highest temperature recorded: $($rc.TemperatureMax) C" }
+    }
+    if (-not $any) { Write-Result INFO 'This PC does not share detailed drive data with Windows (common on some laptops and USB drives)' }
+}
+
+# ================================================================== BATTERY DRAIN TEST
+function Get-BatteryNow {
+    $st = Get-CimInstance -Namespace root\wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object -First 1
+    $full = (Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1).FullChargedCapacity
+    $pct = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1).EstimatedChargeRemaining
+    return [pscustomobject]@{ Cap = $st.RemainingCapacity; Rate = $st.DischargeRate; Full = $full; Pct = $pct
+        OnPower = ([System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -eq 'Online') }
+}
+
+function Show-BatteryDrainTest {
+    if (-not (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)) { [void][System.Windows.Forms.MessageBox]::Show('No battery found on this PC.', 'Battery drain test'); return }
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'Electronic Fix - Battery drain test'
+    $f.Size = New-Object System.Drawing.Size(540, 460)
+    $f.StartPosition = 'CenterScreen'
+    $f.BackColor = [System.Drawing.Color]::White
+    $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+    $intro = New-Object System.Windows.Forms.Label
+    $intro.Text = "Unplug the charger, then press Start. The screen stays on (normal brightness) and the PC sits idle.`r`nThe result estimates battery life for light use like web browsing."
+    $intro.Size = New-Object System.Drawing.Size(500, 48); $intro.Location = New-Object System.Drawing.Point(14, 10)
+    $lblDur = New-Object System.Windows.Forms.Label; $lblDur.Text = 'Minutes:'; $lblDur.AutoSize = $true; $lblDur.Location = New-Object System.Drawing.Point(14, 72)
+    $dur = New-Object System.Windows.Forms.ComboBox; $dur.DropDownStyle = 'DropDownList'; [void]$dur.Items.AddRange(@('5', '10', '15', '30')); $dur.SelectedIndex = 1
+    $dur.Location = New-Object System.Drawing.Point(84, 68); $dur.Width = 56
+    $bStart = New-EFButton 'Start' $null; $bStart.SetPrimary($EFRed); $bStart.SetBounds(160, 64, 110, 34)
+    $bStop = New-EFButton 'Stop' $null; $bStop.SetBounds(280, 64, 110, 34); $bStop.Enabled = $false
+    $big = New-Object System.Windows.Forms.Label
+    $big.Font = New-Object System.Drawing.Font('Segoe UI', 13)
+    $big.Size = New-Object System.Drawing.Size(500, 120); $big.Location = New-Object System.Drawing.Point(14, 108)
+    $b0 = Get-BatteryNow
+    $big.Text = "Charge now: $($b0.Pct)%`r`nPower use: -`r`nEstimated battery life: -"
+    $log = New-Object System.Windows.Forms.ListBox; $log.Size = New-Object System.Drawing.Size(498, 150); $log.Location = New-Object System.Drawing.Point(14, 236)
+    $f.Controls.AddRange(@($intro, $lblDur, $dur, $bStart, $bStop, $big, $log))
+
+    $state = @{ Running = $false; Start = $null; End = $null; StartCap = $null; StartPct = $null; Watts = $null; Hours = $null; Samples = 0 }
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 10000
+    $stopAll = { $timer.Stop(); [EFPower]::KeepAwake($false); $state.Running = $false; $bStart.Enabled = $true; $bStop.Enabled = $false }
+    $timer.Add_Tick({
+        $b = Get-BatteryNow
+        $state.Samples++
+        if ($b.OnPower) { & $stopAll; [void]$log.Items.Add('Charger plugged in - test stopped.'); return }
+        $mins = ((Get-Date) - $state.Start).TotalMinutes
+        $w = $null
+        if ($state.StartCap -and $b.Cap -and $mins -ge 1 -and $state.StartCap -gt $b.Cap) { $w = (($state.StartCap - $b.Cap) / 1000.0) / ($mins / 60.0) }
+        elseif ($b.Rate -and $b.Rate -gt 0) { $w = $b.Rate / 1000.0 }
+        if ($w -and $w -gt 0.5) {
+            $state.Watts = $w
+            if ($b.Full) { $state.Hours = ($b.Full / 1000.0) / $w }
+        }
+        $wTxt = '-'; if ($state.Watts) { $wTxt = '{0:N1} W' -f $state.Watts }
+        $hTxt = 'measuring...'; if ($state.Hours) { $hTxt = '{0}h {1:00}m from a full charge' -f [int][math]::Floor($state.Hours), [int](($state.Hours % 1) * 60) }
+        $left = $state.End - (Get-Date); if ($left.TotalSeconds -lt 0) { $left = New-TimeSpan }
+        $big.Text = "Charge now: $($b.Pct)%   (time left: $('{0:mm\:ss}' -f $left))`r`nPower use: $wTxt`r`nEstimated battery life: $hTxt"
+        [void]$log.Items.Add(("{0:HH:mm:ss}  {1}%  {2}" -f (Get-Date), $b.Pct, $wTxt))
+        $log.TopIndex = $log.Items.Count - 1
+        if ((Get-Date) -ge $state.End) { & $stopAll; [void]$log.Items.Add('Finished.') }
+    })
+    $bStart.Add_Click({
+        $b = Get-BatteryNow
+        if ($b.OnPower) { [void][System.Windows.Forms.MessageBox]::Show('Unplug the charger first, then press Start.', 'Battery drain test'); return }
+        $state.Start = Get-Date
+        $state.End = (Get-Date).AddMinutes([int]$dur.SelectedItem)
+        $state.StartCap = $b.Cap; $state.StartPct = $b.Pct; $state.Watts = $null; $state.Hours = $null; $state.Samples = 0
+        $state.Running = $true
+        [EFPower]::KeepAwake($true)
+        $bStart.Enabled = $false; $bStop.Enabled = $true
+        [void]$log.Items.Add("Started at $($b.Pct)% for $($dur.SelectedItem) minutes.")
+        $timer.Start()
+    })
+    $bStop.Add_Click({ & $stopAll; [void]$log.Items.Add('Stopped.') })
+    $f.Add_FormClosing({ if ($state.Running) { & $stopAll } })
+    [void]$f.ShowDialog()
+    $timer.Dispose()
+    [EFPower]::KeepAwake($false)
+    if (-not $state.Hours) { return }
+    $detail = "uses {0:N1} W at light use - about {1}h {2:00}m from a full charge" -f $state.Watts, [int][math]::Floor($state.Hours), [int](($state.Hours % 1) * 60)
+    $script:Facts['BatteryHours'] = $state.Hours
+    Add-HwResult 'Battery drain test' $detail
+}
+
+# ================================================================== WEBCAM AND MICROPHONE (in Edge)
+$script:CamMicHtml = @'
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Electronic Fix - Webcam and microphone test</title>
+<style>body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:#f4f5f7;color:#22262b}
+header{background:#fff;border-bottom:3px solid #cc0000;padding:12px 20px;font-size:18px}header b{color:#cc0000}
+main{display:flex;gap:16px;padding:16px;flex-wrap:wrap}.card{background:#fff;border-radius:12px;padding:16px;flex:1;min-width:340px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+h2{margin:0 0 10px;font-size:15px;color:#8a9097;text-transform:uppercase;letter-spacing:.05em}
+video{width:100%;background:#111;border-radius:8px;aspect-ratio:16/9;object-fit:contain}
+select{width:100%;padding:6px;margin-bottom:10px;border-radius:6px;border:1px solid #d6d9dd}
+.meter{height:22px;background:#eceef1;border-radius:11px;overflow:hidden}.meter div{height:100%;width:0;background:#1e9e5a;transition:width .05s}
+.info{font-size:13px;color:#5b6168;margin:8px 0}.big{font-size:22px;font-weight:600;margin:10px 0}
+button{background:#cc0000;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:14px;cursor:pointer}button:disabled{background:#c9ccd1}
+.bad{color:#b42323;font-weight:600}.done{margin-top:14px;padding:10px;background:#fdf2e0;border-radius:8px;font-size:14px}</style></head>
+<body><header><b>ELECTRONIC FIX</b> &nbsp;Webcam and microphone test</header>
+<main><div class="card"><h2>Webcam</h2><select id="cams"></select><video id="v" autoplay playsinline muted></video><div class="info" id="camInfo">Starting camera...</div></div>
+<div class="card"><h2>Microphone</h2><select id="mics"></select><div class="info">Talk or tap near the microphone - the bar should move.</div>
+<div class="meter"><div id="lvl"></div></div><div class="big" id="peak">Level: 0%</div>
+<button id="rec">Record 4 seconds</button> <audio id="play" controls style="width:100%;margin-top:10px"></audio><div class="info" id="micInfo"></div></div></main>
+<div style="padding:0 16px 16px"><div class="done">When you are done, close this window - the tool will ask whether each test passed.</div></div>
+<script>
+var camStream=null,micStream=null,ac=null,an=null,raf=0,peak=0;
+function fill(sel,list,kind){sel.innerHTML='';list.forEach(function(d,i){var o=document.createElement('option');o.value=d.deviceId;o.textContent=d.label||(kind+' '+(i+1));sel.appendChild(o);});}
+function startCam(id){if(camStream){camStream.getTracks().forEach(function(t){t.stop();});}
+ navigator.mediaDevices.getUserMedia({video:id?{deviceId:{exact:id},width:{ideal:1920}}:{width:{ideal:1920}}}).then(function(s){camStream=s;var v=document.getElementById('v');v.srcObject=s;
+ var t=s.getVideoTracks()[0];var st=t.getSettings();document.getElementById('camInfo').textContent=t.label+(st.width?(' - '+st.width+' x '+st.height):'');}).catch(function(e){document.getElementById('camInfo').innerHTML='<span class="bad">Camera not working: '+e.name+'</span> (unplugged, disabled, blocked by a privacy switch, or missing driver)';});}
+function startMic(id){if(micStream){micStream.getTracks().forEach(function(t){t.stop();});}if(raf){cancelAnimationFrame(raf);}
+ navigator.mediaDevices.getUserMedia({audio:id?{deviceId:{exact:id}}:true}).then(function(s){micStream=s;document.getElementById('micInfo').textContent=s.getAudioTracks()[0].label;
+ ac=ac||new (window.AudioContext||window.webkitAudioContext)();var src=ac.createMediaStreamSource(s);an=ac.createAnalyser();an.fftSize=1024;src.connect(an);var buf=new Float32Array(an.fftSize);peak=0;
+ (function loop(){an.getFloatTimeDomainData(buf);var sum=0;for(var i=0;i<buf.length;i++){sum+=buf[i]*buf[i];}var lvl=Math.min(100,Math.round(Math.sqrt(sum/buf.length)*300));if(lvl>peak){peak=lvl;}
+ document.getElementById('lvl').style.width=lvl+'%';document.getElementById('peak').textContent='Level: '+lvl+'%   (highest '+peak+'%)';raf=requestAnimationFrame(loop);})();
+ }).catch(function(e){document.getElementById('micInfo').innerHTML='<span class="bad">Microphone not working: '+e.name+'</span> (disabled, muted by a key or switch, or missing driver)';});}
+document.getElementById('rec').onclick=function(){if(!micStream){return;}var b=this;b.disabled=true;b.textContent='Recording...';var ch=[];var r=new MediaRecorder(micStream);
+ r.ondataavailable=function(e){ch.push(e.data);};r.onstop=function(){var a=document.getElementById('play');a.src=URL.createObjectURL(new Blob(ch));a.play();b.disabled=false;b.textContent='Record 4 seconds';};r.start();setTimeout(function(){r.stop();},4000);};
+navigator.mediaDevices.getUserMedia({video:true,audio:true}).catch(function(){}).then(function(s){if(s){s.getTracks().forEach(function(t){t.stop();});}return navigator.mediaDevices.enumerateDevices();}).then(function(ds){
+ var cams=ds.filter(function(d){return d.kind==='videoinput';}),mics=ds.filter(function(d){return d.kind==='audioinput';});
+ var cs=document.getElementById('cams'),ms=document.getElementById('mics');fill(cs,cams,'Camera');fill(ms,mics,'Microphone');
+ if(cams.length){startCam(cams[0].deviceId);}else{document.getElementById('camInfo').innerHTML='<span class="bad">No camera found</span> - check Device Manager, the privacy switch or the camera key';}
+ if(mics.length){startMic(mics[0].deviceId);}else{document.getElementById('micInfo').innerHTML='<span class="bad">No microphone found</span>';}
+ cs.onchange=function(){startCam(cs.value);};ms.onchange=function(){startMic(ms.value);};});
+</script></body></html>
+'@
+
+function Get-EdgePath {
+    return (@("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+              "$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1)
+}
+
+function Show-CamMicTest {
+    $browser = Get-EdgePath
+    $cams = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.PNPClass -eq 'Camera' -or $_.PNPClass -eq 'Image' })
+    $camDetail = 'No camera detected by Windows'
+    if ($cams.Count -gt 0) { $camDetail = 'Camera: ' + (($cams | ForEach-Object { $_.Name }) -join ', ') }
+    if (-not $browser) {
+        Show-CameraTest
+        Show-MicTest
+        return
+    }
+    $html = Join-Path $env:TEMP 'ef-cammic.html'
+    Set-Content -LiteralPath $html -Value $script:CamMicHtml -Encoding UTF8
+    $profileDir = Join-Path $env:TEMP 'ef-cammic-profile'
+    $argsList = "--app=`"file:///$($html -replace '\\', '/')`" --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required --no-first-run --window-size=1000,760 --user-data-dir=`"$profileDir`""
+    $p = Start-Process -FilePath $browser -ArgumentList $argsList -PassThru
+    Wait-Process2 $p 'Webcam and microphone test open - close that window when done...'
+    Set-Status 'Ready.'
+    Add-HwResult 'Webcam' $camDetail
+    Add-HwResult 'Microphone' ''
+}
+
+# ================================================================== MALWARE HIDING PLACES
+$script:Persistence = New-Object System.Collections.ArrayList
+
+function Get-ExePath([string]$Cmd) {
+    $c = [Environment]::ExpandEnvironmentVariables([string]$Cmd).Trim()
+    if ($c.StartsWith('"')) { $e = $c.IndexOf('"', 1); if ($e -gt 1) { return $c.Substring(1, $e - 1) } }
+    $m = [regex]::Match($c, '^(.+?\.(exe|com|bat|cmd|vbs|js|ps1|dll|scr))(\s|,|$)', 'IgnoreCase')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ($c -split '\s')[0]
+}
+
+function Test-TrustedFile([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    try { return ((Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop).Status -eq 'Valid') } catch { return $false }
+}
+
+function Get-PersistenceReason([string]$Cmd) {
+    $c = [Environment]::ExpandEnvironmentVariables([string]$Cmd)
+    if ($c -match '(?i)(powershell|pwsh)(\.exe)?["'']?\s.*(\s-e(c|nc|ncodedcommand)?\s|-w(indowstyle)?\s+h(idden)?\b|downloadstring|iex\b|invoke-expression)') { return 'hidden PowerShell command' }
+    if ($c -match '(?i)\bmshta(\.exe)?\b') { return 'runs a script with mshta' }
+    if ($c -match '(?i)\b(wscript|cscript)(\.exe)?\b') { return 'runs a hidden script' }
+    if ($c -match '(?i)regsvr32.*(/i:http|scrobj)') { return 'downloads code with regsvr32' }
+    if ($c -match '(?i)certutil.*urlcache|bitsadmin.*transfer') { return 'downloads files in the background' }
+    $exe = Get-ExePath $c
+    if ($exe -match '(?i)\\AppData\\|\\Temp\\|\\Users\\Public\\|^[a-z]:\\ProgramData\\[^\\]+$|\\Windows\\Temp\\') {
+        if (-not (Test-Path -LiteralPath $exe)) { return $null }
+        if (-not (Test-TrustedFile $exe)) { return 'unsigned program in a user folder' }
+    }
+    return $null
+}
+
+function Get-PersistenceItems {
+    $items = New-Object System.Collections.ArrayList
+    foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' -and $_.TaskPath -notlike '\Microsoft\*' })) {
+        foreach ($ac in @($t.Actions)) {
+            if (-not $ac.Execute) { continue }
+            $cmd = "$($ac.Execute) $($ac.Arguments)"
+            $why = Get-PersistenceReason $cmd
+            if ($why) { [void]$items.Add([pscustomobject]@{ Kind = 'Task'; Name = $t.TaskName; Detail = "$why - $cmd"; Ref = $t }); break }
+        }
+    }
+    foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.StartMode -ne 'Disabled' -and $_.PathName })) {
+        $why = Get-PersistenceReason $s.PathName
+        if ($why) { [void]$items.Add([pscustomobject]@{ Kind = 'Service'; Name = $s.DisplayName; Detail = "$why - $($s.PathName)"; Ref = $s.Name }) }
+    }
+    foreach ($r in @(Get-StartupItems | Where-Object { $_.Enabled })) {
+        $why = Get-PersistenceReason $r.Command
+        if ($why) { [void]$items.Add([pscustomobject]@{ Kind = 'Startup'; Name = $r.Name; Detail = "$why - $($r.Command)"; Ref = $r }) }
+    }
+    foreach ($c in @(Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'SCM Event Log Consumer' })) {
+        $what = $c.CommandLineTemplate
+        if (-not $what) { $what = 'script consumer' }
+        [void]$items.Add([pscustomobject]@{ Kind = 'WMI'; Name = $c.Name; Detail = "hidden WMI trigger - $what"; Ref = $c })
+    }
+    try {
+        $mp = Get-MpPreference -ErrorAction Stop
+        foreach ($x in @($mp.ExclusionPath)) { if ($x) { [void]$items.Add([pscustomobject]@{ Kind = 'ExclusionPath'; Name = $x; Detail = 'Defender skips this folder - malware adds these'; Ref = $x }) } }
+        foreach ($x in @($mp.ExclusionProcess)) { if ($x) { [void]$items.Add([pscustomobject]@{ Kind = 'ExclusionProcess'; Name = $x; Detail = 'Defender skips this program - malware adds these'; Ref = $x }) } }
+    } catch {}
+    return $items
+}
+
+function Test-Persistence {
+    Write-Result HEAD 'Malware Hiding Places'
+    Set-Status 'Checking scheduled tasks, services and startup entries...'
+    $script:Persistence.Clear()
+    foreach ($i in @(Get-PersistenceItems)) { [void]$script:Persistence.Add($i) }
+    $script:Facts['Persistence'] = $script:Persistence.Count
+    if ($script:Persistence.Count -eq 0) { Write-Result PASS 'Scheduled tasks, services, startup entries, WMI and Defender exclusions look clean'; return }
+    foreach ($i in $script:Persistence) {
+        $d = $i.Detail; if ($d.Length -gt 110) { $d = $d.Substring(0, 107) + '...' }
+        Write-Result WARN "$($i.Kind): $($i.Name) - $d" 'persist'
+    }
+}
+
+function Show-PersistenceCleanup {
+    $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+    Set-Status 'Scanning malware hiding places...'
+    $list = @(Get-PersistenceItems)
+    $form.Cursor = [System.Windows.Forms.Cursors]::Default
+    Set-Status 'Ready.'
+    if ($list.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Nothing suspicious found in scheduled tasks, services, startup entries, WMI or Defender exclusions.', 'Malware hiding places'); return }
+    $items = foreach ($i in $list) { [pscustomobject]@{ Text = "$($i.Kind): $($i.Name)"; Detail = $i.Detail; Checked = $true; Highlight = $true } }
+    $sel = Show-Checklist -Title 'Malware hiding places' -Columns 'Item', 'Why it was flagged' -ApplyText 'Disable selected' -Items @($items) `
+        -Intro "These start programs in ways malware uses. Untick anything you recognise as the customer's own software.`r`nTasks, services and startup entries are DISABLED, not deleted, so they can be turned back on."
+    if ($null -eq $sel) { return }
+    $done = @(); $failed = @()
+    for ($n = 0; $n -lt $list.Count; $n++) {
+        if (-not $sel[$n]) { continue }
+        $i = $list[$n]
+        try {
+            switch ($i.Kind) {
+                'Task'    { Disable-ScheduledTask -TaskName $i.Ref.TaskName -TaskPath $i.Ref.TaskPath -ErrorAction Stop | Out-Null }
+                'Service' { Stop-Service -Name $i.Ref -Force -ErrorAction SilentlyContinue; Set-Service -Name $i.Ref -StartupType Disabled -ErrorAction Stop }
+                'Startup' { Set-StartupEnabled $i.Ref $false }
+                'WMI'     {
+                    Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding -ErrorAction SilentlyContinue |
+                        Where-Object { "$($_.Consumer)" -like "*$($i.Name)*" } | Remove-CimInstance -ErrorAction SilentlyContinue
+                    $i.Ref | Remove-CimInstance -ErrorAction Stop
+                }
+                'ExclusionPath'    { Remove-MpPreference -ExclusionPath $i.Ref -ErrorAction Stop }
+                'ExclusionProcess' { Remove-MpPreference -ExclusionProcess $i.Ref -ErrorAction Stop }
+            }
+            $done += $i.Name
+        } catch { $failed += $i.Name }
+    }
+    if ($done.Count -gt 0) { Add-FixEntry FIX ("Malware hiding places disabled - $($done.Count): " + (Join-Short $done 8)) }
+    if ($failed.Count -gt 0) { Add-FixEntry WARN ("Could not disable: " + (Join-Short $failed 8)) }
+}
+
+function Invoke-SafetyScanner {
+    if (-not (Assert-Online 'download Microsoft Safety Scanner')) { return }
+    if (-not (Confirm-Fix "Run Microsoft Safety Scanner as a second opinion?`r`n`r`nIt downloads about 200 MB from Microsoft, then runs a quick scan and removes anything it finds (10-30 minutes). The window stays usable.")) { return }
+    $exe = Join-Path $env:TEMP 'ef-msert.exe'
+    $url = 'https://go.microsoft.com/fwlink/?LinkId=212732'
+    if (-not [Environment]::Is64BitOperatingSystem) { $url = 'https://go.microsoft.com/fwlink/?LinkId=212733' }
+    [void](Invoke-PsJob "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; (New-Object Net.WebClient).DownloadFile('$url', '$exe')" 'Downloading Microsoft Safety Scanner (about 200 MB)...')
+    if (-not (Test-Path -LiteralPath $exe)) { Add-FixEntry WARN 'Microsoft Safety Scanner download failed'; return }
+    $logPath = "$env:SystemRoot\debug\msert.log"
+    $start = Get-Date
+    $p = Start-Process -FilePath $exe -ArgumentList '/Q' -PassThru -WindowStyle Hidden
+    Wait-Process2 $p 'Microsoft Safety Scanner is scanning (quick scan)...'
+    Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+    $summary = ''
+    if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath).LastWriteTime -ge $start) {
+        $txt = Get-Content -LiteralPath $logPath -Raw -ErrorAction SilentlyContinue
+        $last = $txt.Substring([math]::Max(0, $txt.LastIndexOf('Microsoft Safety Scanner')))
+        if ($last -match '(?i)No infection found') { $summary = 'no threats found' }
+        elseif ($last -match '(?i)Found ([^\r\n]+)') { $summary = 'found: ' + $matches[1] }
+    }
+    if (-not $summary) { $summary = 'scan finished (see C:\Windows\debug\msert.log)' }
+    if ($summary -like 'found*') { Add-FixEntry WARN "Microsoft Safety Scanner - $summary (removed where possible)" }
+    else { Add-FixEntry FIX "Microsoft Safety Scanner - $summary" }
+}
+
+# ================================================================== REMOVE BROWSER EXTENSIONS
+$script:ExtBad = 'coupon|search|pdf converter|converter|weather|shopping|deals|savings|package track|recipe|manuals|maps.*directions|tv stream|speed ?test|safe ?brows|new tab'
+$script:ExtBuiltin = 'Chrome Web Store Payments|Google Docs Offline|Edge relevant text changes|Microsoft Clipboard Extension|Google Translate|^Slides$|^Docs$|^Sheets$'
+
+function Show-ExtensionRemover {
+    $exts = @(Get-BrowserExtensions | Where-Object { $_.Name -notmatch $script:ExtBuiltin })
+    if ($exts.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No browser extensions found for this Windows account.', 'Remove browser extensions'); return }
+    $items = foreach ($e in $exts) {
+        $flag = ($e.Name -match $script:ExtBad)
+        $d = $e.Id; if ($flag) { $d = "Looks like adware - $($e.Id)" }
+        [pscustomobject]@{ Text = "$($e.Browser): $($e.Name)"; Detail = $d; Checked = $flag; Highlight = $flag }
+    }
+    $sel = Show-Checklist -Title 'Remove browser extensions' -Columns 'Extension', 'Why / ID' -ApplyText 'Remove selected' -Items @($items) `
+        -Intro "Red = looks like adware. Chrome, Edge and Firefox will be closed first.`r`nIf the customer syncs their browser to an account, removed extensions can come back - remove them there too."
+    if ($null -eq $sel) { return }
+    $chosen = @(); for ($i = 0; $i -lt $exts.Count; $i++) { if ($sel[$i]) { $chosen += $exts[$i] } }
+    if ($chosen.Count -eq 0) { return }
+    Stop-Process -Name chrome, msedge, firefox -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    $done = @()
+    foreach ($e in $chosen) {
+        try {
+            if ($e.Browser -eq 'Firefox') {
+                if ($e.Dir -and (Test-Path -LiteralPath $e.Dir)) { Remove-Item -LiteralPath $e.Dir -Recurse -Force -ErrorAction Stop }
+            } else {
+                if ($e.Dir -and (Test-Path -LiteralPath $e.Dir)) { Remove-Item -LiteralPath $e.Dir -Recurse -Force -ErrorAction Stop }
+                $vendor = 'Google\Chrome'; if ($e.Browser -eq 'Edge') { $vendor = 'Microsoft\Edge' }
+                foreach ($root in 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node', 'HKCU:\SOFTWARE') {
+                    Remove-Item -LiteralPath "$root\$vendor\Extensions\$($e.Id)" -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                foreach ($root in 'HKLM:\SOFTWARE\Policies', 'HKCU:\SOFTWARE\Policies') {
+                    $fl = "$root\$vendor\ExtensionInstallForcelist"
+                    $props = Get-ItemProperty -LiteralPath $fl -ErrorAction SilentlyContinue
+                    if ($props) {
+                        foreach ($pp in $props.PSObject.Properties) {
+                            if ($pp.Name -notlike 'PS*' -and "$($pp.Value)" -like "$($e.Id)*") { Remove-ItemProperty -LiteralPath $fl -Name $pp.Name -ErrorAction SilentlyContinue }
+                        }
+                    }
+                }
+            }
+            $done += "$($e.Browser) $($e.Name)"
+        } catch { Add-FixEntry WARN "Could not remove $($e.Browser) extension $($e.Name): $($_.Exception.Message)" }
+    }
+    if ($done.Count -gt 0) { Add-FixEntry FIX ("Browser extensions removed - $($done.Count): " + (Join-Short $done 8)) }
+}
+
+# ================================================================== WINDOWS RESET HELPER
+function Show-ResetHelper {
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'Electronic Fix - Reset or reinstall Windows'
+    $f.Size = New-Object System.Drawing.Size(520, 440)
+    $f.StartPosition = 'CenterScreen'
+    $f.BackColor = [System.Drawing.Color]::White
+    $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+    $note = New-Object System.Windows.Forms.Label
+    $note.Text = "Before any reset: back up the customer's data, note the BitLocker recovery key, and save the reports."
+    $note.Size = New-Object System.Drawing.Size(470, 40); $note.Location = New-Object System.Drawing.Point(16, 10)
+    $note.ForeColor = $EFRed
+    $f.Controls.Add($note)
+    $state = @{ Choice = '' }
+    $opts = @(
+        ,@('reset', 'Reset this PC (keep files or remove everything)')
+        ,@('recovery', 'Restart into recovery options (advanced startup)')
+        ,@('assistant', 'Download Windows 11 Installation Assistant (upgrade)')
+        ,@('mct11', 'Download Windows 11 install USB tool')
+        ,@('mct10', 'Download Windows 10 install USB tool')
+        ,@('settings', 'Open Windows recovery settings')
+    )
+    $y = 56
+    foreach ($o in $opts) {
+        $b = New-EFButton $o[1] $null
+        $b.AlignLeft = $true
+        $b.Tag = $o[0]
+        $b.SetBounds(16, $y, 470, 40)
+        $b.Add_Click({ $state.Choice = [string]$this.Tag; $f.Close() })
+        $f.Controls.Add($b)
+        $y += 48
+    }
+    [void]$f.ShowDialog()
+    $desk = [Environment]::GetFolderPath('Desktop')
+    $dl = {
+        param($url, $name, $label)
+        if (-not (Assert-Online 'download it')) { return }
+        $path = Join-Path $desk $name
+        [void](Invoke-PsJob "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; (New-Object Net.WebClient).DownloadFile('$url', '$path')" "Downloading $label...")
+        if (Test-Path -LiteralPath $path) { Add-FixEntry FIX "$label downloaded to the desktop"; Start-Process -FilePath $path }
+        else { Add-FixEntry WARN "$label download failed" }
+    }
+    switch ($state.Choice) {
+        'reset' {
+            if (Confirm-Fix "Open Reset this PC?`r`n`r`nWindows asks whether to keep the customer's files or remove everything. Make sure the data is backed up first.") {
+                $sr = "$env:SystemRoot\System32\systemreset.exe"
+                if (Test-Path $sr) { Start-Process $sr } else { Start-Process 'ms-settings:recovery' }
+                Add-FixEntry FIX 'Reset this PC opened'
+            }
+        }
+        'recovery' {
+            if (Confirm-Fix "Restart into recovery options now?`r`n`r`nThe PC restarts in 10 seconds. Save the reports first.") {
+                Add-FixEntry FIX 'Restarting into recovery options'
+                shutdown.exe /r /o /t 10 | Out-Null
+            }
+        }
+        'assistant' { & $dl 'https://go.microsoft.com/fwlink/?linkid=2171764' 'Windows11InstallationAssistant.exe' 'Windows 11 Installation Assistant' }
+        'mct11'     { & $dl 'https://go.microsoft.com/fwlink/?linkid=2156295' 'MediaCreationTool_Win11.exe' 'Windows 11 install USB tool' }
+        'mct10'     { & $dl 'https://go.microsoft.com/fwlink/?LinkId=691209' 'MediaCreationTool_Win10.exe' 'Windows 10 install USB tool' }
+        'settings'  { Start-Process 'ms-settings:recovery' }
+    }
+}
+
 # ================================================================== QUICK FIXES
 function Invoke-Fix([string]$Name, [string]$Confirm, [scriptblock]$Action) {
     if ($Confirm) {
@@ -3656,6 +4257,10 @@ $FixWinUpd   = { try { Show-WuInstaller 'Software' } catch { $form.Cursor = [Sys
 $FixRepairs  = { try { Show-RepairsToolkit } catch { $form.Cursor = [System.Windows.Forms.Cursors]::Default; Add-FixEntry WARN "Repairs error: $($_.Exception.Message)" } }
 $FixDrive    = { try { Show-DriveRepair } catch { $form.Cursor = [System.Windows.Forms.Cursors]::Default; Add-FixEntry WARN "Drive repair error: $($_.Exception.Message)" } }
 $FixBsod     = { try { Show-BsodExplainer } catch {} }
+$FixNetTrouble = { try { Invoke-NetTroubleshooter } catch { Add-FixEntry WARN "Network troubleshooter error: $($_.Exception.Message)" } }
+$FixPersist    = { try { Show-PersistenceCleanup } catch { $form.Cursor = [System.Windows.Forms.Cursors]::Default; Add-FixEntry WARN "Hiding places error: $($_.Exception.Message)" } }
+$FixExt        = { try { Show-ExtensionRemover } catch { Add-FixEntry WARN "Extension remover error: $($_.Exception.Message)" } }
+$FixResetWin   = { try { Show-ResetHelper } catch { Add-FixEntry WARN "Reset helper error: $($_.Exception.Message)" } }
 $FixSettings = { Start-Process notepad.exe -ArgumentList ('"' + $script:SettingsPath + '"') -Wait; Read-Settings; Set-Status 'Settings reloaded.' }
 
 $FixPower = {
@@ -3890,8 +4495,10 @@ $tests = [ordered]@{
     'Drivers (Device Manager)' = 'Test-Drivers'
     'Network & speed test'     = 'Test-Network'
     'Storage / hard drive'     = 'Test-Storage'
+    'Detailed drive health'    = 'Test-DriveDetail'
     'Junk files'               = 'Test-JunkFiles'
     'Bloatware & scam check'   = 'Test-Bloatware'
+    'Malware hiding places'    = 'Test-Persistence'
     'Battery health'           = 'Test-Battery'
     'Windows & security'       = 'Test-WindowsSecurity'
     'Windows 11 readiness'     = 'Test-Win11Ready'
@@ -4098,12 +4705,12 @@ New-Caption $tabHw 'Hardware tests - mark each pass or fail' 4
 $hwList = @(
     @('Keyboard test', { Show-KeyboardTest }),
     @('Screen / dead pixel test', { Show-ScreenTest }),
-    @('Webcam test', { Show-CameraTest }),
-    @('Microphone test', { Show-MicTest }),
+    @('Webcam and microphone test', { try { Show-CamMicTest } catch { Add-FixEntry WARN "Webcam/mic test error: $($_.Exception.Message)" } }),
     @('Speaker test (left / right)', { Show-SpeakerTest }),
     @('USB port test', { Show-UsbTest }),
     @('Touchpad / touchscreen test', { Show-TouchTest }),
     @('GPU stress test (graphics card)', { try { Show-GpuStressTest } catch { Add-FixEntry WARN "GPU stress test error: $($_.Exception.Message)" } }),
+    @('Battery drain test (laptops)', { try { Show-BatteryDrainTest } catch { [EFPower]::KeepAwake($false); Add-FixEntry WARN "Battery test error: $($_.Exception.Message)" } }),
     @('Stress test (CPU at 100% + temps)', { try { Show-StressTest } catch { Add-FixEntry WARN "Stress test error: $($_.Exception.Message)" } })
 )
 $y = 28
@@ -4115,6 +4722,8 @@ $fixList = @(
     @('Fix all safe issues (from the checkup)', $FixSafeAll), @('Find and install missing drivers', $FixDrivers),
     @('Install Windows updates', $FixWinUpd), @('Windows repairs (clock, printing, sound...)', $FixRepairs),
     @('Drive repair (errors, optimize, old Windows)', $FixDrive), @('Explain blue screen crashes', $FixBsod),
+    @('Network troubleshooter', $FixNetTrouble), @('Malware hiding places...', $FixPersist),
+    @('Remove browser extensions...', $FixExt), @('Reset or reinstall Windows...', $FixResetWin),
     @('Back up customer data...', $FixBackup), @('Restore from backup...', $FixRestore),
     @('Startup apps...', $FixStartup), @('Cleaner (temp files, browser cache)...', $FixCleaner),
     @('Remove programs / bloatware...', $FixPrograms), @('Turn off ads, tips and pop-ups...', $FixTweaks),

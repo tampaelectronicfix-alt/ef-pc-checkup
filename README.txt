@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v7.1
+ELECTRONIC FIX - PC CHECKUP  v8.0
 ==================================
 
 HOW TO RUN
@@ -21,6 +21,25 @@ Check-in snapshots are saved in Reports\Snapshots on the USB drive.
 
 If Windows says the files are blocked: right-click each file -> Properties ->
 tick "Unblock" -> OK.
+
+NEW IN v8
+- Network troubleshooter (Fixes tab, or click "No internet" in the results):
+  tests adapter > IP address > router > internet > DNS > websites and says
+  in plain words where it breaks, with the right fix button.
+- Detailed drive health (Tests tab): hours used, reallocated / pending /
+  unreadable sectors, cable errors, SSD life left and data written.
+- Battery drain test (Hardware tab, laptops): unplug, run 5-30 minutes,
+  get real battery life for light use.
+- Webcam and microphone test (Hardware tab): live camera preview, mic level
+  meter and record-and-play-back, in one window.
+- Malware hiding places (Tests tab + Fixes tab): suspicious scheduled tasks,
+  services, startup entries, hidden WMI triggers and Defender exclusions.
+  The fix DISABLES them (not deletes), so they can be turned back on.
+- Microsoft Safety Scanner as a second opinion (Fixes > Malware scan).
+- Remove browser extensions directly (Chrome, Edge, Firefox) - adware-looking
+  ones are ticked for you. Browsers are closed first.
+- Reset or reinstall Windows: Reset this PC, restart into recovery, or
+  download Microsoft's Windows 11 / Windows 10 install tools.
 
 NEW IN v7
 - Click to fix: problems in the results have a red "Fix" button - click the
