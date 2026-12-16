@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v6.0
+    Electronic Fix - PC Checkup  v6.1
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -234,7 +234,7 @@ public class EFResultList : Panel {
         get { return filter; }
         set { filter = string.IsNullOrEmpty(value) ? null : value; UpdateSize(); AutoScrollPosition = new Point(0, 0); Invalidate(); }
     }
-    List<Row> Visible() {
+    List<Row> VisibleRows() {
         if (filter == null) return rows;
         List<Row> v = new List<Row>();
         Row pendingHead = null;
@@ -260,7 +260,7 @@ public class EFResultList : Panel {
         rows.Add(new Row { Header = false, Status = status ?? "", Item = item ?? "", Detail = detail ?? "" });
         UpdateSize(); ScrollToEnd();
     }
-    int TotalHeight() { int h = 8; foreach (Row r in Visible()) h += r.Header ? HeadH : RowH; return h + 8; }
+    int TotalHeight() { int h = 8; foreach (Row r in VisibleRows()) h += r.Header ? HeadH : RowH; return h + 8; }
     void UpdateSize() { AutoScrollMinSize = new Size(0, TotalHeight()); }
     void ScrollToEnd() { if (filter == null) AutoScrollPosition = new Point(0, TotalHeight()); Invalidate(); }
     protected override void OnScroll(ScrollEventArgs se) { base.OnScroll(se); Invalidate(); }
@@ -319,7 +319,7 @@ public class EFResultList : Panel {
         using (Font fPill = new Font("Segoe UI", 8f, FontStyle.Bold))
         using (Pen sep = new Pen(Color.FromArgb(240, 241, 243)))
         {
-            List<Row> vis = Visible();
+            List<Row> vis = VisibleRows();
             if (filter != null && vis.Count == 0) {
                 TextRenderer.DrawText(g, "Nothing in this group. Click the highlighted box again to show everything.", fItem,
                     new Rectangle(8, y + 10, w - 16, 30), Color.FromArgb(138, 144, 151), TextFormatFlags.Left);
@@ -368,7 +368,7 @@ public class EFResultList : Panel {
     exit
 }
 
-$script:Version = '6.0'
+$script:Version = '6.1'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
