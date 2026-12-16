@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v6.2
+ELECTRONIC FIX - PC CHECKUP  v7.0
 ==================================
 
 HOW TO RUN
@@ -21,6 +21,23 @@ Check-in snapshots are saved in Reports\Snapshots on the USB drive.
 
 If Windows says the files are blocked: right-click each file -> Properties ->
 tick "Unblock" -> OK.
+
+NEW IN v7
+- Click to fix: problems in the results have a red "Fix" button - click the
+  line to fix it (proxy, hosts file, Defender, clock, startup apps, drivers,
+  junk files, bloatware, drive errors, restart and more).
+- Quick fixes: after a checkup, "Safe fixes ready" fixes every low-risk item
+  in one click (also on the Fixes tab as "Fix all safe issues").
+- Find and install missing drivers from Windows Update.
+- Install Windows updates inside the tool, with progress.
+- Blue screen explainer: crash codes translated into a likely cause
+  (driver, RAM, drive, graphics, overheating) with the right fix button.
+- Windows repairs: clock, printing, sound, Bluetooth, Windows Search,
+  Microsoft Store, Start menu, fast DNS, Defender/firewall, proxy, hosts.
+- Drive repair: check for errors, fix at next restart, optimize, remove the
+  old Windows install and update leftovers.
+- Live monitor in the header: CPU, RAM, disk and temperature.
+- New check: clock accuracy (a wrong clock breaks websites and sign-ins).
 
 NEW IN v6
 - PC Health Score (0-100) after every checkup: shown in the window, on both
