@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v7.0
+ELECTRONIC FIX - PC CHECKUP  v7.1
 ==================================
 
 HOW TO RUN

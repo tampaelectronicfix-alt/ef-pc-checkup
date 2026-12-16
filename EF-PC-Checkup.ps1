@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v7.0
+    Electronic Fix - PC Checkup  v7.1
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -416,7 +416,7 @@ public class EFResultList : Panel {
     exit
 }
 
-$script:Version = '7.0'
+$script:Version = '7.1'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -3459,18 +3459,18 @@ function Show-BsodExplainer {
 # ================================================================== REPAIRS TOOLKIT
 function Show-RepairsToolkit {
     $repairs = @(
-        @('Fix the clock (sync internet time)', 'Wrong time causes "connection not private" errors', { Repair-Clock })
-        @('Fix printing (clear stuck print jobs)', 'Restarts the print spooler', { Repair-Printing })
-        @('Fix sound', 'Restarts the Windows audio services', { Repair-Sound })
-        @('Fix Bluetooth', 'Restarts the Bluetooth services', { Repair-Bluetooth })
-        @('Rebuild Windows Search', 'When search finds nothing - rebuilds in the background', { Repair-Search })
-        @('Repair Microsoft Store', 'Re-registers and resets the Store', { Repair-Store })
-        @('Repair Start menu and taskbar', 'When Start or the taskbar will not open', { Repair-StartMenu })
-        @('Set fast, safe DNS (Cloudflare 1.1.1.1)', 'Faster lookups, blocks nothing', { Set-FastDns $true })
-        @('Set DNS back to automatic', 'Undo the line above', { Set-FastDns $false })
-        @('Turn Defender and firewall back on', 'After malware switched them off', { Repair-Protection })
-        @('Remove proxy server', 'Adware and scams set these', { Repair-Proxy })
-        @('Reset hosts file', 'Removes website hijacks (keeps a backup)', { Repair-Hosts })
+        ,@('Fix the clock (sync internet time)', 'Wrong time causes "connection not private" errors', { Repair-Clock })
+        ,@('Fix printing (clear stuck print jobs)', 'Restarts the print spooler', { Repair-Printing })
+        ,@('Fix sound', 'Restarts the Windows audio services', { Repair-Sound })
+        ,@('Fix Bluetooth', 'Restarts the Bluetooth services', { Repair-Bluetooth })
+        ,@('Rebuild Windows Search', 'When search finds nothing - rebuilds in the background', { Repair-Search })
+        ,@('Repair Microsoft Store', 'Re-registers and resets the Store', { Repair-Store })
+        ,@('Repair Start menu and taskbar', 'When Start or the taskbar will not open', { Repair-StartMenu })
+        ,@('Set fast, safe DNS (Cloudflare 1.1.1.1)', 'Faster lookups, blocks nothing', { Set-FastDns $true })
+        ,@('Set DNS back to automatic', 'Undo the line above', { Set-FastDns $false })
+        ,@('Turn Defender and firewall back on', 'After malware switched them off', { Repair-Protection })
+        ,@('Remove proxy server', 'Adware and scams set these', { Repair-Proxy })
+        ,@('Reset hosts file', 'Removes website hijacks (keeps a backup)', { Repair-Hosts })
     )
     $items = foreach ($r in $repairs) { [pscustomobject]@{ Text = $r[0]; Detail = $r[1]; Checked = $false } }
     $sel = Show-Checklist -Title 'Windows repairs' -Columns 'Repair', 'What it does' -ApplyText 'Run selected' -Items @($items) `
