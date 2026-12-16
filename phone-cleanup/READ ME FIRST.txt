@@ -1,0 +1,38 @@
+ELECTRONIC FIX - PHONE CLEAN-UP & TUNE-UP (Android)
+====================================================
+
+SET UP (once per PC)
+1. Unzip this folder somewhere permanent, e.g. C:\Electronic Fix\Phone Clean-Up
+2. Double-click "Start Phone Clean-Up.bat".
+   - If Windows shows "Windows protected your PC", click More info > Run anyway.
+   - The first time, it offers to download Google's free ADB tool (about 7 MB). Click Yes.
+3. Samsung phones: if the phone isn't found, install the "Samsung USB Driver for Mobile Phones".
+
+ON THE CUSTOMER'S PHONE
+1. Settings > About phone > Software information > tap "Build number" 7 times.
+2. Settings > Developer options > turn on "USB debugging".
+3. Plug in with a data cable and tap "Allow" on the phone.
+
+USING IT
+1. Type the RepairDesk ticket number, click Connect. It scans automatically.
+2. Red rows = high risk, orange = medium. Double-click any app to look it up on Google Play
+   (if it isn't on Google Play, that's a bad sign).
+3. Tick the apps, then:
+   - Disable (safe, can undo)  <- start here
+   - Uninstall (permanent)
+   - Remove screen & notification access / Stop notifications / Block pop-ups
+4. Home screen hijacked? Click "Reset to stock home screen".
+5. App won't uninstall? Click "Open device admin settings", switch that app off, try again.
+6. Fake virus alerts from websites? Click "Open browser notification settings" and turn off
+   website notifications.
+7. Click "Finish & turn off USB debugging". The phone goes back to normal and a report is
+   saved in Documents\Electronic Fix Clean-Ups (attach it to the ticket).
+
+GOOD TO KNOW
+- It only lists apps the customer downloaded. It never touches the phone's built-in system apps.
+- "Low" doesn't always mean safe and "High" doesn't always mean bad: password managers and
+  launchers the customer chose on purpose can score high. Ask the customer if unsure.
+- The program checks for updates every time it opens and asks before installing.
+  You can also click "Check for program updates".
+- You can edit the trusted app stores, stock home screens and warning words at the top of
+  PhoneCleanUp.ps1 (open it in Notepad).
