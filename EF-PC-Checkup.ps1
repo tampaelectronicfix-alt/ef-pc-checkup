@@ -1,5 +1,5 @@
 <#
-    Electronic Fix - PC Checkup  v8.0
+    Electronic Fix - PC Checkup  v8.1
     Auto tests, hardware tests, quick fixes, before/after and customer reports.
     Run as Administrator - use Run-Checkup.bat.
 #>
@@ -418,13 +418,20 @@ public static class EFPower {
     static extern uint SetThreadExecutionState(uint flags);
     public static void KeepAwake(bool on) { SetThreadExecutionState(on ? 0x80000003u : 0x80000000u); }
 }
+
+// Tells Explorer to refresh the desktop and file icons
+public static class EFShell {
+    [DllImport("shell32.dll")]
+    static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
+    public static void Refresh() { SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); }
+}
 '@ -ReferencedAssemblies System.Windows.Forms, System.Drawing -ErrorAction Stop
 } catch {
     [void][System.Windows.Forms.MessageBox]::Show("The tool's display parts failed to load:`r`n`r`n$($_.Exception.Message)", 'Electronic Fix - PC Checkup')
     exit
 }
 
-$script:Version = '8.0'
+$script:Version = '8.1'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -2692,7 +2699,7 @@ function Invoke-FullService {
     if ($script:Settings.FullServiceAddSupportInfo -ne $false) {
         $added = @()
         if (-not (Test-SupportInfo)) { try { Set-SupportInfo $true; $added += 'support info in Settings > About' } catch {} }
-        if (-not (Test-Path -LiteralPath $script:ShortcutPath)) { try { Set-SupportShortcut $true; $added += 'desktop shortcut' } catch {} }
+        if (-not (Test-SupportShortcut)) { try { Set-SupportShortcut $true; $added += 'desktop shortcut' } catch {} }
         if ($added.Count -gt 0) { Add-FixEntry FIX ("Electronic Fix in Windows - added " + ($added -join ' and ')) }
     }
     $form.Cursor = [System.Windows.Forms.Cursors]::Default
@@ -2952,7 +2959,8 @@ function Get-HealthWord([int]$Score) {
 $script:OemKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation'
 $script:EfKey = 'HKLM:\SOFTWARE\ElectronicFix'
 $script:EfData = Join-Path $env:ProgramData 'ElectronicFix'
-$script:ShortcutPath = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Electronic Fix Support.url'
+$script:ShortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Electronic Fix Support.url'
+$script:ShortcutPathsOld = @((Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Electronic Fix Support.url'))
 
 function Get-ShopInfo {
     $s = $script:Settings
@@ -3031,6 +3039,11 @@ function Set-SupportInfo([bool]$On) {
     }
 }
 
+function Test-SupportShortcut {
+    foreach ($p in @($script:ShortcutPath) + $script:ShortcutPathsOld) { if (Test-Path -LiteralPath $p) { return $true } }
+    return $false
+}
+
 function Set-SupportShortcut([bool]$On) {
     if ($On) {
         try { Save-BrandFiles } catch {}
@@ -3038,32 +3051,74 @@ function Set-SupportShortcut([bool]$On) {
         $lines = @('[InternetShortcut]', "URL=$($i.Web)")
         $ico = Join-Path $script:EfData 'ef.ico'
         if (Test-Path -LiteralPath $ico) { $lines += "IconFile=$ico"; $lines += 'IconIndex=0' }
-        Set-Content -LiteralPath $script:ShortcutPath -Value $lines -Encoding ASCII
+        Set-Content -LiteralPath $script:ShortcutPath -Value $lines -Encoding ASCII -ErrorAction Stop
     } else {
-        Remove-Item -LiteralPath $script:ShortcutPath -Force -ErrorAction SilentlyContinue
+        foreach ($p in @($script:ShortcutPath) + $script:ShortcutPathsOld) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
     }
+    try { [EFShell]::Refresh() } catch {}
+}
+
+function Get-SupportInfoCheck {
+    $cur = Get-ItemProperty -LiteralPath $script:OemKey -ErrorAction SilentlyContinue
+    $lines = @()
+    foreach ($n in 'Manufacturer', 'SupportPhone', 'SupportURL', 'SupportHours') {
+        $v = ''; if ($cur) { $v = [string]$cur.$n }
+        if ($v) { $lines += "   $n = $v" }
+    }
+    return $lines
 }
 
 function Show-SupportInfoTool {
+    if (-not $script:IsAdmin) {
+        [void][System.Windows.Forms.MessageBox]::Show("This needs Administrator rights.`r`n`r`nClose the tool and start it with Run-Checkup.bat (click Yes on the Windows prompt).", 'Electronic Fix in Windows', 'OK', 'Warning')
+        return
+    }
     $i = Get-ShopInfo
     $hasInfo = Test-SupportInfo
-    $hasLink = Test-Path -LiteralPath $script:ShortcutPath
+    $hasLink = Test-SupportShortcut
     $detail = (@($i.Name, $i.Phone, $i.Web) | Where-Object { $_ }) -join ' - '
+    $s0 = 'not added yet'; if ($hasInfo) { $s0 = 'already added - Apply writes it again' }
+    $s1 = 'not added yet'; if ($hasLink) { $s1 = 'already added - Apply creates it again' }
     $items = @(
-        [pscustomobject]@{ Text = 'Support info in Settings > System > About'; Detail = $detail; Checked = $hasInfo }
-        [pscustomobject]@{ Text = 'Desktop shortcut "Electronic Fix Support"'; Detail = "Opens $($i.Web)"; Checked = $hasLink }
+        [pscustomobject]@{ Text = 'Support info in Settings > System > About'; Detail = "$detail  ($s0)"; Checked = $true }
+        [pscustomobject]@{ Text = 'Desktop shortcut "Electronic Fix Support"'; Detail = "Opens $($i.Web)  ($s1)"; Checked = $true }
     )
     $sel = Show-Checklist -Title 'Electronic Fix in Windows' -Columns 'Add to this PC', 'Shows' -ApplyText 'Apply' -Items $items `
-        -Intro "Ticked = added. Untick to remove it again (the computer maker's original support info is put back).`r`nChange the name, phone, website or hours in Settings (ShopName, ShopPhone, ShopWebsite, ShopHours)."
+        -Intro "Ticked = add it (or write it again). Unticked = remove it (the computer maker's original support info is put back).`r`nChange the name, phone, website or hours in Settings (ShopName, ShopPhone, ShopWebsite, ShopHours)."
     if ($null -eq $sel) { return }
-    $done = @()
-    if ($sel[0] -ne $hasInfo) { Set-SupportInfo $sel[0]; if ($sel[0]) { $done += 'support info added to Settings > About' } else { $done += 'support info removed' } }
-    if ($sel[1] -ne $hasLink) { Set-SupportShortcut $sel[1]; if ($sel[1]) { $done += 'desktop shortcut added' } else { $done += 'desktop shortcut removed' } }
-    if ($done.Count -eq 0) { Set-Status 'Electronic Fix in Windows: no changes.'; return }
-    Add-FixEntry FIX ("Electronic Fix in Windows - " + ($done -join ', '))
+    $done = @(); $errs = @()
+    try {
+        if ($sel[0]) { Set-SupportInfo $true; $done += 'support info added to Settings > About' }
+        elseif ($hasInfo) { Set-SupportInfo $false; $done += 'support info removed' }
+    } catch { $errs += "Support info: $($_.Exception.Message)" }
+    try {
+        if ($sel[1]) { Set-SupportShortcut $true; $done += 'desktop shortcut added' }
+        elseif ($hasLink) { Set-SupportShortcut $false; $done += 'desktop shortcut removed' }
+    } catch { $errs += "Shortcut: $($_.Exception.Message)" }
+
+    $msg = ''
     if ($sel[0]) {
-        $r = [System.Windows.Forms.MessageBox]::Show('Open Settings > About to see it?', 'Electronic Fix in Windows', 'YesNo')
-        if ("$r" -eq 'Yes') { Start-Process 'ms-settings:about' }
+        $check = @(Get-SupportInfoCheck)
+        if ((Test-SupportInfo) -and $check.Count -gt 0) { $msg += "Support info is saved in Windows:`r`n" + ($check -join "`r`n") + "`r`n`r`n" }
+        else { $msg += "Support info could NOT be saved.`r`n`r`n" }
+    }
+    if ($sel[1]) {
+        if (Test-Path -LiteralPath $script:ShortcutPath) { $msg += "Desktop shortcut created:`r`n   $($script:ShortcutPath)`r`n`r`n" }
+        else { $msg += "Desktop shortcut could NOT be created.`r`n`r`n" }
+    }
+    foreach ($e in $errs) { $msg += "Error - $e`r`n" }
+    if ($done.Count -gt 0 -and $errs.Count -eq 0) { Add-FixEntry FIX ("Electronic Fix in Windows - " + ($done -join ', ')) }
+    foreach ($e in $errs) { Add-FixEntry WARN "Electronic Fix in Windows - $e" }
+    if ($sel[0]) {
+        $msg += "If Settings is already open, close it first - it only reads this when it opens.`r`n`r`nOpen Settings > System > About now?"
+        $r = [System.Windows.Forms.MessageBox]::Show($msg, 'Electronic Fix in Windows', 'YesNo')
+        if ("$r" -eq 'Yes') {
+            Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 800
+            Start-Process 'ms-settings:about'
+        }
+    } elseif ($msg) {
+        [void][System.Windows.Forms.MessageBox]::Show($msg, 'Electronic Fix in Windows')
     }
 }
 
