@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v10.1
+ELECTRONIC FIX - PC CHECKUP  v10.2
 ==================================
 
 HOW TO RUN
@@ -15,6 +15,20 @@ HOW TO RUN
      ...-CUSTOMER.html  plain-English summary with your logo (opens to print/PDF)
      ...-TECH.html      full technical details for the bench
    (plus ...-BATTERY.html for laptops)
+
+NEW IN v10.2 - PRINT STICKERS ON THE SHOP DYMO FROM ANY BENCH PC
+1. On the shop PC with the DYMO plugged in, run PC Checkup from the USB drive
+   once and choose Tools > Set up this PC as the shop label printer. It shares
+   the DYMO, opens printer sharing in the firewall (private networks only) and
+   adds a hidden account "eflabels" that is only used for printing. The
+   printer details are saved in this USB drive's settings.json.
+2. On a bench PC: connect it to the shop network, then Tools > Print service
+   sticker. It connects to the DYMO by itself (the first time installs the
+   driver, about 30 seconds).
+3. Clean exit removes the DYMO connection from the customer's PC.
+The shop PC must be on and awake. settings.json now holds the printing
+account's password - it can only print labels, but keep the USB drive safe.
+If you use more than one USB drive, copy settings.json to each one.
 
 NEW IN v10.1 - PICKUP TOOLS (Tools page > Pickup)
 - Quality check before pickup: re-check done, problems left, hardware tests,

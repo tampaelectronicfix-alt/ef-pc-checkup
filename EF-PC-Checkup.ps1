@@ -709,7 +709,7 @@ public static class EFBench {
     exit
 }
 
-$script:Version = '10.1'
+$script:Version = '10.2'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -5732,6 +5732,7 @@ function Invoke-CleanExit {
     $msg = "Remove everything PC Checkup left on this computer?`r`n`r`n" +
            " - temporary test files and test browser windows`r`n - overnight mode files and task`r`n - put sleep settings back if they were changed`r`n"
     if ($toolOnPc) { $msg += " - the copy of PC Checkup in $($script:ToolRoot) (deleted when the tool closes; reports stay)`r`n" }
+    if (Get-LabelSetting 'StickerPrinter') { $msg += " - the connection to the shop label printer`r`n" }
     $msg += "`r`nThe Electronic Fix support info and desktop shortcut stay. Restore points stay."
     $r = $script:Ask.Show($msg, 'Clean exit', 'YesNo', 'Question')
     if ("$r" -ne 'Yes') { return }
@@ -5766,6 +5767,7 @@ function Invoke-CleanExit {
         $done += 'overnight mode files'
     }
     Remove-Item -LiteralPath (Join-Path $env:PUBLIC 'Desktop\Electronic Fix - overnight results.html') -Force -ErrorAction SilentlyContinue
+    try { if (Remove-ShopLabelPrinter) { $done += 'shop label printer connection' } } catch {}
 
     if ($toolOnPc) {
         $files = @('EF-PC-Checkup.ps1', 'EF-PC-Checkup.ps1.bak', 'Run-Checkup.bat', 'README.txt', 'settings.json', 'logo.png') | ForEach-Object { Join-Path $script:ToolRoot $_ }
@@ -5929,8 +5931,20 @@ function Show-ServiceSticker {
     $i = Get-ShopInfo
     $days = 90
     if ($script:Settings.PSObject.Properties['WarrantyDays'] -and [int]$script:Settings.WarrantyDays -gt 0) { $days = [int]$script:Settings.WarrantyDays }
+    $shop = $null
+    $script:ShopPrinterError = ''
+    if (Get-LabelSetting 'StickerPrinter') {
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $shop = Connect-ShopLabelPrinter
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        if (-not $shop) {
+            $why = "Couldn't reach the shop label printer ($(Get-LabelSetting 'StickerPrinter')).`r`n`r`nMake sure this PC is on the shop network and the shop PC is on and awake."
+            if ($script:ShopPrinterError) { $why += "`r`n`r`nWindows said: $($script:ShopPrinterError)" }
+            [void]$script:Ask.Show($why, 'Service sticker', 'OK', 'Warning')
+        }
+    }
     $printers = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'Fax|OneNote|XPS' } | ForEach-Object { $_.Name })
-    if ($printers.Count -eq 0) { [void]$script:Ask.Show('No printers are set up on this PC. Add your label printer in Windows, then try again.', 'Service sticker'); return }
+    if ($printers.Count -eq 0) { [void]$script:Ask.Show("No printers are available on this PC.`r`n`r`nTo use the DYMO on the shop PC: run PC Checkup on that PC once and choose Tools > Set up this PC as the shop label printer.", 'Service sticker'); return }
 
     $f = New-Object System.Windows.Forms.Form
     $f.Text = 'Electronic Fix - Service sticker'
@@ -5944,6 +5958,7 @@ function Show-ServiceSticker {
     $cbP = New-Object System.Windows.Forms.ComboBox; $cbP.DropDownStyle = 'DropDownList'; $cbP.SetBounds(130, 16, 400, 28); [void]$cbP.Items.AddRange($printers); $f.Controls.Add($cbP)
     $pick = 0
     for ($n = 0; $n -lt $printers.Count; $n++) { if ($printers[$n] -match 'DYMO|Brother QL|Zebra|Label|Rollo|Munbyn') { $pick = $n; break } }
+    if ($shop) { for ($n = 0; $n -lt $printers.Count; $n++) { if ($printers[$n] -eq $shop) { $pick = $n; break } } }
     $cbP.SelectedIndex = $pick
     & $mk 'Label size:' 16 58
     $sizes = [ordered]@{ '2.25 x 1.25 in (DYMO 30334)' = @(2.25, 1.25); '2.4 x 1.1 in (Brother 62 mm)' = @(2.4, 1.1); '2 x 1 in' = @(2.0, 1.0); '3 x 2 in' = @(3.0, 2.0); '4 x 2 in' = @(4.0, 2.0) }
@@ -6034,6 +6049,139 @@ function Get-WarrantyLine {
     try { $u = [datetime]::ParseExact([string]$cur.WarrantyUntil, 'yyyy-MM-dd', $null) } catch { return $null }
     if ($u -ge (Get-Date).Date) { return [pscustomobject]@{ Status = 'PASS'; Text = "Under Electronic Fix warranty until $($u.ToString('MMM d, yyyy'))" } }
     return [pscustomobject]@{ Status = 'INFO'; Text = "Warranty ended $($u.ToString('MMM d, yyyy'))" }
+}
+
+# ================================================================== SHOP LABEL PRINTER OVER THE NETWORK (v10.2)
+# The DYMO stays on the shop PC. That PC shares it; bench PCs connect over the shop network.
+$script:LabelShare = 'EF-Labels'
+$script:LabelUser = 'eflabels'
+
+function Get-LabelSetting([string]$Name) {
+    $p = $script:Settings.PSObject.Properties[$Name]
+    if ($p) { return [string]$p.Value }
+    return ''
+}
+
+function Test-TcpPort([string]$Host2, [int]$Port, [int]$Ms = 1500) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $c.BeginConnect($Host2, $Port, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne($Ms) -and $c.Connected) { $c.EndConnect($ar); return $true }
+        return $false
+    } catch { return $false } finally { $c.Close() }
+}
+
+function New-RandomPassword {
+    $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $b = New-Object byte[] 20
+    $rng.GetBytes($b)
+    return (-join ($b | ForEach-Object { $chars[$_ % $chars.Length] })) + '!7'
+}
+
+# Run once on the shop PC that has the DYMO plugged in
+function Show-LabelPrinterSetup {
+    if (-not $script:IsAdmin) { [void]$script:Ask.Show('This needs Administrator rights - start the tool with Run-Checkup.bat.', 'Shop label printer', 'OK', 'Warning'); return }
+    $local = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'Local' -and $_.Name -match 'DYMO|LabelWriter|Brother QL|Zebra|Rollo|Label' })
+    if ($local.Count -eq 0) {
+        [void]$script:Ask.Show("No label printer is plugged into this PC.`r`n`r`nRun this on the PC that has the DYMO connected by USB, with the DYMO software installed and a test label printing.", 'Shop label printer', 'OK', 'Warning')
+        return
+    }
+    $pr = $local[0]
+    $r = $script:Ask.Show("Share '$($pr.Name)' so bench computers can print stickers over the shop network?`r`n`r`nThis PC will:`r`n - share the printer as '$($script:LabelShare)'`r`n - turn on printer sharing in the firewall (private networks only)`r`n - add a hidden account '$($script:LabelUser)' that can only be used to print labels`r`n`r`nThe printer details are saved in this USB drive's settings, so every bench PC finds it.", 'Shop label printer', 'YesNo', 'Question')
+    if ("$r" -ne 'Yes') { return }
+    $notes = @()
+    try {
+        Set-Printer -Name $pr.Name -Shared $true -ShareName $script:LabelShare -ErrorAction Stop
+    } catch { [void]$script:Ask.Show("Could not share the printer: $($_.Exception.Message)", 'Shop label printer', 'OK', 'Warning'); return }
+
+    try { Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28502' -ErrorAction Stop } catch { [void](Invoke-Hidden 'netsh.exe' 'advfirewall firewall set rule group="File and Printer Sharing" new enable=Yes') }
+    foreach ($svc in 'Spooler', 'LanmanServer') { try { Set-Service -Name $svc -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name $svc -ErrorAction SilentlyContinue } catch {} }
+
+    $pub = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq 'Public' })
+    if ($pub.Count -gt 0) {
+        $r2 = $script:Ask.Show("This PC's network '$($pub[0].Name)' is set to Public, which blocks printer sharing.`r`n`r`nSet it to Private? (Only do this on the shop's own network.)", 'Shop label printer', 'YesNo', 'Question')
+        if ("$r2" -eq 'Yes') { foreach ($n in $pub) { try { Set-NetConnectionProfile -InterfaceIndex $n.InterfaceIndex -NetworkCategory Private -ErrorAction Stop } catch {} }; $notes += 'network set to Private' }
+        else { $notes += 'network is still Public - bench PCs may not reach the printer' }
+    }
+
+    $pass = New-RandomPassword
+    $sec = ConvertTo-SecureString $pass -AsPlainText -Force
+    try {
+        $u = Get-LocalUser -Name $script:LabelUser -ErrorAction SilentlyContinue
+        if ($u) { Set-LocalUser -Name $script:LabelUser -Password $sec -PasswordNeverExpires $true -ErrorAction Stop; Enable-LocalUser -Name $script:LabelUser -ErrorAction SilentlyContinue }
+        else { New-LocalUser -Name $script:LabelUser -Password $sec -PasswordNeverExpires -UserMayNotChangePassword -Description 'Electronic Fix - label printing only' -ErrorAction Stop | Out-Null }
+        try { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $script:LabelUser -ErrorAction SilentlyContinue } catch {}
+        $ul = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+        New-Item -Path $ul -Force | Out-Null
+        New-ItemProperty -Path $ul -Name $script:LabelUser -Value 0 -PropertyType DWord -Force | Out-Null
+    } catch { [void]$script:Ask.Show("Could not create the printing account: $($_.Exception.Message)", 'Shop label printer', 'OK', 'Warning'); return }
+
+    $ip = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -ne 'WellKnown' -and $_.IPAddress -notlike '169.254*' -and $_.InterfaceAlias -notmatch 'vEthernet|VMware|VirtualBox|Loopback' } | Select-Object -First 1).IPAddress
+    Set-SettingValue 'StickerPrinter' ("\\$env:COMPUTERNAME\$($script:LabelShare)")
+    Set-SettingValue 'StickerPrinterIp' ([string]$ip)
+    Set-SettingValue 'StickerPrinterUser' $script:LabelUser
+    Set-SettingValue 'StickerPrinterPass' $pass
+    Save-Settings
+
+    $sleep = Get-SleepValue 'STANDBYIDLE'
+    if ($sleep -and $sleep -gt 0) { $notes += "this PC sleeps after $([math]::Round($sleep / 60)) minutes - stickers can't print while it sleeps (Settings > System > Power to change)" }
+    $msg = "Done. Bench computers can now print stickers on '$($pr.Name)'.`r`n`r`nPrinter: \\$env:COMPUTERNAME\$($script:LabelShare)"
+    if ($ip) { $msg += "  (also $ip)" }
+    $msg += "`r`n`r`nOn a bench PC: connect it to the shop network, then Tools > Print service sticker - it connects by itself."
+    if ($notes.Count -gt 0) { $msg += "`r`n`r`nNote: " + ($notes -join '; ') }
+    [void]$script:Ask.Show($msg, 'Shop label printer', 'OK', 'Information')
+    Set-Status 'Shop label printer is shared.'
+}
+
+# Connects this PC to the shared shop label printer. Returns the printer name, or $null.
+function Connect-ShopLabelPrinter {
+    $unc = Get-LabelSetting 'StickerPrinter'
+    if (-not $unc) { return $null }
+    if ($unc -notmatch '^\\\\([^\\]+)\\(.+)$') { return $null }
+    $server = $matches[1]; $share = $matches[2]
+    if ($server -eq $env:COMPUTERNAME) {
+        $mine = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.ShareName -eq $share } | Select-Object -First 1)
+        if ($mine) { return $mine[0].Name }
+        return $null
+    }
+    $targets = @($server)
+    $ip = Get-LabelSetting 'StickerPrinterIp'
+    if ($ip) { $targets += $ip }
+    foreach ($t in $targets) {
+        $name = "\\$t\$share"
+        $have = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $name })
+        if ($have.Count -gt 0) { return $name }
+        Set-Status "Looking for the shop label printer on $t..."
+        if (-not (Test-TcpPort $t 445)) { continue }
+        $user = Get-LabelSetting 'StickerPrinterUser'; $pass = Get-LabelSetting 'StickerPrinterPass'
+        if ($user -and $pass) { [void](Invoke-Hidden 'cmdkey.exe' ("/add:{0} /user:{1}\{2} /pass:{3}" -f $t, $server, $user, $pass)) }
+        Set-Status "Connecting to the shop label printer on $t (first time installs the driver)..."
+        try {
+            Add-Printer -ConnectionName $name -ErrorAction Stop
+            $script:ShopPrinterAdded = $name
+            return $name
+        } catch { $script:ShopPrinterError = $_.Exception.Message }
+    }
+    return $null
+}
+
+# Clean exit: remove the shop printer connection and its saved sign-in from a customer's PC
+function Remove-ShopLabelPrinter {
+    $unc = Get-LabelSetting 'StickerPrinter'
+    if ($unc -notmatch '^\\\\([^\\]+)\\(.+)$') { return $false }
+    $server = $matches[1]; $share = $matches[2]
+    if ($server -eq $env:COMPUTERNAME) { return $false }
+    $removed = $false
+    foreach ($t in @($server, (Get-LabelSetting 'StickerPrinterIp')) | Where-Object { $_ }) {
+        $name = "\\$t\$share"
+        if (@(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $name }).Count -gt 0) {
+            try { Remove-Printer -Name $name -ErrorAction Stop; $removed = $true } catch {}
+        }
+        $ck = Invoke-Hidden 'cmdkey.exe' "/delete:$t"
+        if ($ck.Output -match 'deleted successfully') { $removed = $true }
+    }
+    return $removed
 }
 
 # ================================================================== UI
@@ -6261,6 +6409,7 @@ $script:FixSections = [ordered]@{
 }
 $script:ToolSections = [ordered]@{
     'Pickup'        = @('Quality check before pickup', 'Counter screen for the customer', 'Print service sticker...', 'Clean exit (remove our leftovers)')
+    'Shop setup'    = @('Set up this PC as the shop label printer...')
     'Customer data' = @('Back up customer data...', 'Restore from backup...')
     'Software'      = @('Install apps...', 'Update everything')
     'Windows'       = @('Before-reinstall rescue...', 'Reset or reinstall Windows...', 'After reinstall: put things back...', 'Memory test (restarts PC)', 'Add Electronic Fix to Windows...')
@@ -6271,6 +6420,7 @@ Register-Action 'FULL SERVICE (one click)' { Invoke-FullService } 'everything on
 Register-Action 'Quality check before pickup' { Invoke-QualityCheck } 'quality check qc pickup ready handover'
 Register-Action 'Counter screen for the customer' { Show-CounterScreen } 'counter screen customer show summary pickup'
 Register-Action 'Print service sticker...' { Show-ServiceSticker } 'sticker label print warranty dymo brother'
+Register-Action 'Set up this PC as the shop label printer...' { Show-LabelPrinterSetup } 'dymo label printer share network shop setup sticker'
 Register-Action 'Clean exit (remove our leftovers)' { Invoke-CleanExit } 'clean exit leftovers remove tool traces'
 Register-Action 'Overnight mode...' { Show-OvernightMode } 'overnight night unattended updates restart memory test defender full scan'
 Register-Action 'Before-reinstall rescue...' { Show-RescueSheet } 'rescue reinstall reset product key bitlocker wifi passwords office printers'
@@ -6599,6 +6749,13 @@ function Build-SettingsPage {
     $t.Text = [string]$script:Settings.UpdateUrl
     $t.SetBounds(4, $y, $w - 4, 24); $pg.Controls.Add($t); $y += 34
     $script:SettingsFields['UpdateUrl'] = $t
+    $l2 = New-Label 'Shop label printer (filled in by the setup on the shop PC)' 9 'Regular' $cMuted
+    $l2.Location = New-Object System.Drawing.Point(4, $y); $pg.Controls.Add($l2); $y += 20
+    $t2 = New-Object System.Windows.Forms.TextBox
+    $t2.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $t2.Text = Get-LabelSetting 'StickerPrinter'
+    $t2.SetBounds(4, $y, $w - 4, 24); $pg.Controls.Add($t2); $y += 34
+    $script:SettingsFields['StickerPrinter'] = $t2
     $adv = New-EFButton 'Edit app and startup lists (settings file)...' $null
     $adv.Font = New-Object System.Drawing.Font('Segoe UI', 9)
     $adv.SetBounds(4, $y, $w - 4, 32)
@@ -6623,7 +6780,7 @@ function Build-SettingsPage {
 }
 function Save-SettingsPage {
     try {
-        foreach ($k in 'ShopName', 'ShopPhone', 'ShopWebsite', 'ShopHours', 'UpdateUrl') { Set-SettingValue $k ($script:SettingsFields[$k].Text.Trim()) }
+        foreach ($k in 'ShopName', 'ShopPhone', 'ShopWebsite', 'ShopHours', 'UpdateUrl', 'StickerPrinter') { Set-SettingValue $k ($script:SettingsFields[$k].Text.Trim()) }
         $wd = 0
         if ([int]::TryParse($script:SettingsFields['WarrantyDays'].Text.Trim(), [ref]$wd) -and $wd -ge 0) { Set-SettingValue 'WarrantyDays' $wd }
         foreach ($k in 'ShowRecommendationsOnCustomerReport', 'FullServiceAddSupportInfo') { Set-SettingValue $k ([bool]$script:SettingsFields[$k].Checked) }
