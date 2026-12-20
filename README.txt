@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v10.0
+ELECTRONIC FIX - PC CHECKUP  v10.1
 ==================================
 
 HOW TO RUN
@@ -15,6 +15,22 @@ HOW TO RUN
      ...-CUSTOMER.html  plain-English summary with your logo (opens to print/PDF)
      ...-TECH.html      full technical details for the bench
    (plus ...-BATTERY.html for laptops)
+
+NEW IN v10.1 - PICKUP TOOLS (Tools page > Pickup)
+- Quality check before pickup: re-check done, problems left, hardware tests,
+  Windows activated, internet, clock, virus protection, free space, no restart
+  waiting, overnight mode finished, reports saved, clean exit done. Anything
+  not right gets a Fix button.
+- Counter screen for the customer: full-screen "Your computer is ready!" with
+  the health score, speed wins and what you did. Click or Esc to close.
+- Print service sticker: logo, service date, warranty end date, phone and
+  website on your label printer (DYMO, Brother and others). Warranty length is
+  on the Settings page (90 days to start). The PC remembers the warranty date -
+  when it comes back, the tool says if it's still under warranty.
+- Clean exit: removes the tool's temporary files, test browser windows and
+  overnight mode files, puts sleep settings back, and deletes the tool's own
+  files if it was copied onto the PC (when it closes - reports stay). The
+  Electronic Fix support info and desktop shortcut stay.
 
 NEW IN v10
 - Overnight mode (Fix page > Start here): runs Windows updates (restarting

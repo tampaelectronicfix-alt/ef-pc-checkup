@@ -709,7 +709,7 @@ public static class EFBench {
     exit
 }
 
-$script:Version = '10.0'
+$script:Version = '10.1'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -3296,7 +3296,7 @@ function Add-SettingDefault([string]$Name, $Value) {
 }
 $changedSettings = $false
 foreach ($d in @(@('ShopName', 'Electronic Fix'), @('ShopPhone', '(813) 770-2521'), @('ShopWebsite', 'https://TampaElectronicFix.com'),
-                 @('ShopHours', ''), @('UpdateUrl', ''), @('FullServiceAddSupportInfo', $true))) {
+                 @('ShopHours', ''), @('UpdateUrl', ''), @('FullServiceAddSupportInfo', $true), @('WarrantyDays', 90))) {
     if (Add-SettingDefault $d[0] $d[1]) { $changedSettings = $true }
 }
 if ($changedSettings -and (Test-Path -LiteralPath $script:SettingsPath)) { Save-Settings }
@@ -3988,6 +3988,9 @@ function Invoke-RowAction([string]$Key, [switch]$NoConfirm) {
             'safety'     { Invoke-SafetyScanner; return }
             'winold'     { if ($NoConfirm -or (Confirm-Fix "Remove the old Windows install and update leftovers?`r`n`r`nOften frees 10-30 GB. You can't go back to the previous Windows version afterwards.")) { Add-FixEntry FIX (Invoke-WinOldCleanup) }; return }
             'powerplan'  { & $FixPower; return }
+            'recheck'    { Set-Mode $rbOut; Select-Page 'Check'; Invoke-Checkup; return }
+            'savereports' { Invoke-SaveReports; return }
+            'cleanexit'  { Invoke-CleanExit; return }
         }
         $name = $script:ActionNames[$Key]
         if (-not $name) { return }
@@ -5700,6 +5703,339 @@ function Show-OvernightMode {
     Set-Status 'Overnight mode is running.'
 }
 
+# ================================================================== PICKUP TOOLS (v10.1)
+function Test-RebootPending {
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { return $true }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { return $true }
+    return $false
+}
+
+function Get-ClockOffMinutes {
+    try {
+        $req = [System.Net.WebRequest]::Create('https://www.microsoft.com')
+        $req.Method = 'HEAD'; $req.Timeout = 5000
+        $resp = $req.GetResponse()
+        $netTime = [datetime]::Parse($resp.Headers['Date']).ToUniversalTime()
+        $resp.Close()
+        return [int][math]::Round(([datetime]::UtcNow - $netTime).TotalMinutes)
+    } catch { return $null }
+}
+
+# ---------------------------------------------------------------- clean exit
+function Invoke-CleanExit {
+    $ov = Get-OvernightState
+    if ($ov -and $ov.Status -eq 'Running') {
+        [void]$script:Ask.Show('Overnight mode is still running on this PC. Stop it first (Fix > Overnight mode), then run Clean exit.', 'Clean exit', 'OK', 'Warning')
+        return
+    }
+    $toolOnPc = ($script:ToolRoot -like "$env:SystemDrive\*")
+    $msg = "Remove everything PC Checkup left on this computer?`r`n`r`n" +
+           " - temporary test files and test browser windows`r`n - overnight mode files and task`r`n - put sleep settings back if they were changed`r`n"
+    if ($toolOnPc) { $msg += " - the copy of PC Checkup in $($script:ToolRoot) (deleted when the tool closes; reports stay)`r`n" }
+    $msg += "`r`nThe Electronic Fix support info and desktop shortcut stay. Restore points stay."
+    $r = $script:Ask.Show($msg, 'Clean exit', 'YesNo', 'Question')
+    if ("$r" -ne 'Yes') { return }
+    $done = @()
+    if ($ov -and -not $ov.Imported) { [void](Import-OvernightResults) }
+
+    Set-Status 'Clean exit: closing test windows...'
+    try { Stop-GpuTestBrowser } catch {}
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*ef-cammic-profile*' })) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    try { [EFPower]::KeepAwake($false) } catch {}
+    Start-Sleep -Milliseconds 800
+
+    Set-Status 'Clean exit: removing temporary files...'
+    $n = 0
+    foreach ($it in @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'ef-*' -Force -ErrorAction SilentlyContinue)) {
+        try { Remove-Item -LiteralPath $it.FullName -Recurse -Force -ErrorAction Stop; $n++ } catch {}
+    }
+    if ($n -gt 0) { $done += "$n temporary item(s)" }
+
+    if ($ov) {
+        try {
+            if ($null -ne $ov.Power.Standby) { & powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP STANDBYIDLE $ov.Power.Standby | Out-Null }
+            if ($null -ne $ov.Power.Hibernate) { & powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE $ov.Power.Hibernate | Out-Null }
+            & powercfg.exe /setactive SCHEME_CURRENT | Out-Null
+        } catch {}
+    }
+    & schtasks.exe /Delete /TN $script:OvnTask /F 2>$null | Out-Null
+    if (Test-Path -LiteralPath $script:OvnDir) {
+        Remove-Item -LiteralPath $script:OvnDir -Recurse -Force -ErrorAction SilentlyContinue
+        $done += 'overnight mode files'
+    }
+    Remove-Item -LiteralPath (Join-Path $env:PUBLIC 'Desktop\Electronic Fix - overnight results.html') -Force -ErrorAction SilentlyContinue
+
+    if ($toolOnPc) {
+        $files = @('EF-PC-Checkup.ps1', 'EF-PC-Checkup.ps1.bak', 'Run-Checkup.bat', 'README.txt', 'settings.json', 'logo.png') | ForEach-Object { Join-Path $script:ToolRoot $_ }
+        $script:DeleteOnExit = @($files | Where-Object { Test-Path -LiteralPath $_ })
+        $done += 'PC Checkup copy (removed when the tool closes)'
+    }
+    $script:CleanExitDone = $true
+    if ($done.Count -eq 0) { $done += 'nothing was left behind' }
+    Add-FixEntry INFO ('Clean exit - ' + ($done -join ', '))
+    Set-Status 'Clean exit done.'
+}
+
+# Deletes the tool's own files after it closes (only when it was copied onto the PC)
+function Invoke-DeleteOnExit {
+    if (-not $script:DeleteOnExit -or $script:DeleteOnExit.Count -eq 0) { return }
+    $dels = ($script:DeleteOnExit | ForEach-Object { "del /f /q `"$_`"" }) -join ' & '
+    $dir = $script:ToolRoot
+    $cmd = "ping 127.0.0.1 -n 4 >nul & $dels & rd `"$dir`" 2>nul"
+    Start-Process cmd.exe -ArgumentList "/c $cmd" -WindowStyle Hidden
+}
+
+# ---------------------------------------------------------------- quality check before pickup
+function Invoke-QualityCheck {
+    Write-Line HEAD 'Quality check before pickup'
+    $bad = 0
+    $add = {
+        param([bool]$Ok, [string]$Good, [string]$Bad, [string]$Action = '', [switch]$Soft)
+        if ($Ok) { Write-Line PASS $Good }
+        elseif ($Soft) { Write-Line WARN $Bad $Action; $script:QcBad++ }
+        else { Write-Line FAIL $Bad $Action; $script:QcBad++ }
+    }
+    $script:QcBad = 0
+    Set-Status 'Quality check...'
+
+    & $add ([bool]$script:StepDone[2]) 'Re-check done (before / after is in the report)' 'Re-check not run yet - run the checkup as a Pickup' 'recheck'
+    $left = @($script:Report | Where-Object { $_.Status -eq 'FAIL' -and $_.Section -ne 'Before & After' -and $_.Section -ne 'Summary' })
+    if ($script:Report.Count -gt 0) {
+        & $add ($left.Count -eq 0) 'No problems left in the latest checkup' "$($left.Count) problem(s) still in the latest checkup - fix them or tell the customer" -Soft
+    }
+    $hwBad = @($script:HwResults | Where-Object { $_.Status -ne 'PASS' })
+    if ($script:HwResults.Count -gt 0) { & $add ($hwBad.Count -eq 0) 'All hardware tests passed' "$($hwBad.Count) hardware test(s) failed - make sure the customer knows" -Soft }
+
+    $lic = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($lic) { & $add ([int]$lic.LicenseStatus -eq 1) 'Windows is activated' 'Windows is NOT activated' 'activation' }
+
+    Update-NetStatus
+    & $add $script:Online 'Internet works' 'No internet connection' 'nettrouble'
+    if ($script:Online) {
+        $off = Get-ClockOffMinutes
+        if ($null -ne $off) { & $add ([math]::Abs($off) -lt 3) 'Clock is correct' "Clock is off by $([math]::Abs($off)) minutes" 'time' }
+    }
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        if ($mp.AntivirusEnabled) { & $add ([bool]$mp.RealTimeProtectionEnabled) 'Virus protection is on' 'Microsoft Defender real-time protection is OFF' 'protect' }
+        else {
+            $av = @(Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue)
+            & $add ($av.Count -gt 0) "Virus protection: $(($av | ForEach-Object { $_.displayName }) -join ', ')" 'No antivirus found' 'protect'
+        }
+    } catch {}
+    $vol = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'" -ErrorAction SilentlyContinue
+    if ($vol -and $vol.Size) {
+        $pct = [math]::Round($vol.FreeSpace * 100 / $vol.Size)
+        & $add ($pct -ge 15) "Free space: $pct% ($(Format-Size $vol.FreeSpace))" "Free space is low: $pct% ($(Format-Size $vol.FreeSpace))" 'cleaner' -Soft
+    }
+    & $add (-not (Test-RebootPending)) 'No restart waiting' 'A restart is waiting to finish updates - restart before pickup' 'restart'
+    $ov = Get-OvernightState
+    & $add (-not ($ov -and $ov.Status -eq 'Running')) 'Overnight mode is not running' 'Overnight mode is still running' -Soft
+    & $add ([bool]$script:StepDone[3]) 'Reports saved' 'Reports not saved yet' 'savereports'
+    & $add ([bool]$script:CleanExitDone) 'Clean exit done' 'Clean exit not done - remove the tool''s leftovers' 'cleanexit' -Soft
+
+    if ($script:QcBad -eq 0) { Write-Line PASS 'Ready for pickup!'; Set-Status 'Quality check passed - ready for pickup.' }
+    else { Write-Line INFO "$($script:QcBad) item(s) to look at - click Fix on a line to sort it"; Set-Status "Quality check: $($script:QcBad) item(s) to look at." }
+}
+
+# ---------------------------------------------------------------- counter screen for the customer
+function Get-FriendlyFixText([string]$t) {
+    $t = $t -replace '\s*\((evening)\)\s*$', ''
+    $t = $t -replace '\s*\([^)]*\)\s*$', ''
+    $t = $t -replace '^(.{0,80}?)(:\s.*)$', '$1'
+    if ($t.Length -gt 80) { $t = $t.Substring(0, 77) + '...' }
+    return $t
+}
+
+function Show-CounterScreen {
+    $i = Get-ShopInfo
+    $f = New-Object System.Windows.Forms.Form
+    $f.FormBorderStyle = 'None'
+    $f.WindowState = 'Maximized'
+    $f.TopMost = $true
+    $f.BackColor = [System.Drawing.Color]::White
+    $f.KeyPreview = $true
+    $f.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $scr = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $k = [math]::Max(0.7, [math]::Min(1.6, $scr.Height / 1080.0))
+    $fnt = { param([float]$size, [string]$style = 'Regular') New-Object System.Drawing.Font('Segoe UI', [float]($size * $k), [System.Drawing.FontStyle]$style) }
+    $W = $scr.Width; $margin = [int](90 * $k); $y = [int](50 * $k)
+
+    $bar = New-Object System.Windows.Forms.Panel; $bar.BackColor = $EFRed; $bar.SetBounds(0, 0, $W, [int](12 * $k)); $f.Controls.Add($bar)
+    if ($script:LogoPath) {
+        $pb = New-Object System.Windows.Forms.PictureBox
+        $pb.Image = [System.Drawing.Image]::FromFile($script:LogoPath); $pb.SizeMode = 'Zoom'
+        $pb.SetBounds($margin, $y, [int](360 * $k), [int](96 * $k)); $f.Controls.Add($pb)
+    } else {
+        $lg = New-Object System.Windows.Forms.Label; $lg.Text = 'ELECTRONIC FIX'; $lg.ForeColor = $EFRed; $lg.Font = & $fnt 34 'Bold'; $lg.AutoSize = $true; $lg.Location = New-Object System.Drawing.Point($margin, $y); $f.Controls.Add($lg)
+    }
+    $y += [int](130 * $k)
+    $h1 = New-Object System.Windows.Forms.Label; $h1.Text = 'Your computer is ready!'; $h1.Font = & $fnt 40 'Bold'; $h1.AutoSize = $true
+    $h1.ForeColor = [System.Drawing.Color]::FromArgb(34, 38, 43); $h1.Location = New-Object System.Drawing.Point($margin, $y); $f.Controls.Add($h1)
+    $y += [int](90 * $k)
+
+    if ($null -ne $script:HealthScore) {
+        $hs = [int]$script:HealthScore
+        $col = [System.Drawing.Color]::FromArgb(30, 158, 90)
+        if ($hs -lt 60) { $col = [System.Drawing.Color]::FromArgb(204, 0, 0) } elseif ($hs -lt 80) { $col = [System.Drawing.Color]::FromArgb(224, 138, 0) }
+        $sc = New-Object System.Windows.Forms.Label; $sc.Text = "$hs"; $sc.Font = & $fnt 72 'Bold'; $sc.ForeColor = $col; $sc.AutoSize = $true
+        $sc.Location = New-Object System.Drawing.Point(($margin - [int](8 * $k)), $y); $f.Controls.Add($sc)
+        $sl = New-Object System.Windows.Forms.Label; $sl.Text = "PC Health Score`r`n$(Get-HealthWord $hs)"; $sl.Font = & $fnt 20; $sl.AutoSize = $true
+        $sl.ForeColor = [System.Drawing.Color]::FromArgb(91, 97, 104); $sl.Location = New-Object System.Drawing.Point(($margin + $sc.PreferredWidth + [int](10 * $k)), ($y + [int](34 * $k))); $f.Controls.Add($sl)
+        $y += [int](150 * $k)
+    }
+    foreach ($wn in @(Get-SpeedHighlights)) {
+        $l = New-Object System.Windows.Forms.Label; $l.Text = [string][char]0x2714 + "  $wn"; $l.Font = & $fnt 26 'Bold'; $l.AutoSize = $true
+        $l.ForeColor = [System.Drawing.Color]::FromArgb(22, 122, 69); $l.Location = New-Object System.Drawing.Point($margin, $y); $f.Controls.Add($l)
+        $y += [int](56 * $k)
+    }
+    $fixes = @($script:FixLog | Where-Object { $_.Status -eq 'FIX' } | ForEach-Object { Get-FriendlyFixText $_.Text } | Select-Object -Unique)
+    $hwPass = @($script:HwResults | Where-Object { $_.Status -eq 'PASS' }).Count
+    if ($fixes.Count -gt 0 -or $hwPass -gt 0) {
+        $y += [int](16 * $k)
+        $wh = New-Object System.Windows.Forms.Label; $wh.Text = 'What we did'; $wh.Font = & $fnt 22 'Bold'; $wh.AutoSize = $true
+        $wh.ForeColor = [System.Drawing.Color]::FromArgb(34, 38, 43); $wh.Location = New-Object System.Drawing.Point($margin, $y); $f.Controls.Add($wh)
+        $y += [int](52 * $k)
+        $maxRows = [math]::Max(3, [int](($scr.Height - $y - 150 * $k) / (42 * $k)))
+        $lines = @($fixes)
+        if ($hwPass -gt 0) { $lines += "Tested the hardware - $hwPass test(s) passed" }
+        $shown = 0
+        foreach ($ln in $lines) {
+            if ($shown -ge $maxRows) { break }
+            if ($shown -eq $maxRows - 1 -and $lines.Count -gt $maxRows) { $ln = "...and $($lines.Count - $shown) more on your report" }
+            $l = New-Object System.Windows.Forms.Label; $l.Text = [string][char]0x2022 + "  $ln"; $l.Font = & $fnt 18; $l.AutoSize = $true
+            $l.ForeColor = [System.Drawing.Color]::FromArgb(51, 56, 61); $l.Location = New-Object System.Drawing.Point(($margin + [int](6 * $k)), $y); $f.Controls.Add($l)
+            $y += [int](42 * $k); $shown++
+        }
+    }
+    $ft = New-Object System.Windows.Forms.Label
+    $ft.Text = "Thank you for choosing $($i.Name)!     $($i.Phone)     $($i.Web -replace '^https?://', '')"
+    $ft.Font = & $fnt 18 'Bold'; $ft.ForeColor = [System.Drawing.Color]::White; $ft.BackColor = $EFRed; $ft.TextAlign = 'MiddleCenter'
+    $ft.SetBounds(0, $scr.Height - [int](80 * $k), $W, [int](80 * $k)); $f.Controls.Add($ft)
+    $hint = New-Object System.Windows.Forms.Label; $hint.Text = 'Click anywhere or press Esc to close'; $hint.Font = & $fnt 10; $hint.AutoSize = $true
+    $hint.ForeColor = [System.Drawing.Color]::FromArgb(176, 181, 187); $hint.Location = New-Object System.Drawing.Point(($W - [int](300 * $k)), [int](24 * $k)); $f.Controls.Add($hint)
+    $close = { $f.Close() }
+    $f.Add_KeyDown({ if ($_.KeyCode -eq 'Escape' -or $_.KeyCode -eq 'Space' -or $_.KeyCode -eq 'Enter') { $f.Close() } })
+    $f.Add_Click($close)
+    foreach ($c in $f.Controls) { $c.Add_Click($close) }
+    [void]$f.ShowDialog()
+    $f.Dispose()
+}
+
+# ---------------------------------------------------------------- service sticker
+function Show-ServiceSticker {
+    $i = Get-ShopInfo
+    $days = 90
+    if ($script:Settings.PSObject.Properties['WarrantyDays'] -and [int]$script:Settings.WarrantyDays -gt 0) { $days = [int]$script:Settings.WarrantyDays }
+    $printers = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'Fax|OneNote|XPS' } | ForEach-Object { $_.Name })
+    if ($printers.Count -eq 0) { [void]$script:Ask.Show('No printers are set up on this PC. Add your label printer in Windows, then try again.', 'Service sticker'); return }
+
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'Electronic Fix - Service sticker'
+    $f.Size = New-Object System.Drawing.Size(560, 470)
+    $f.StartPosition = 'CenterScreen'
+    $f.BackColor = [System.Drawing.Color]::White
+    $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+    $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false
+    $mk = { param($t, $x, $y) $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Location = New-Object System.Drawing.Point($x, $y); $f.Controls.Add($l) }
+    & $mk 'Printer:' 16 20
+    $cbP = New-Object System.Windows.Forms.ComboBox; $cbP.DropDownStyle = 'DropDownList'; $cbP.SetBounds(130, 16, 400, 28); [void]$cbP.Items.AddRange($printers); $f.Controls.Add($cbP)
+    $pick = 0
+    for ($n = 0; $n -lt $printers.Count; $n++) { if ($printers[$n] -match 'DYMO|Brother QL|Zebra|Label|Rollo|Munbyn') { $pick = $n; break } }
+    $cbP.SelectedIndex = $pick
+    & $mk 'Label size:' 16 58
+    $sizes = [ordered]@{ '2.25 x 1.25 in (DYMO 30334)' = @(2.25, 1.25); '2.4 x 1.1 in (Brother 62 mm)' = @(2.4, 1.1); '2 x 1 in' = @(2.0, 1.0); '3 x 2 in' = @(3.0, 2.0); '4 x 2 in' = @(4.0, 2.0) }
+    $cbS = New-Object System.Windows.Forms.ComboBox; $cbS.DropDownStyle = 'DropDownList'; $cbS.SetBounds(130, 54, 400, 28); foreach ($s in $sizes.Keys) { [void]$cbS.Items.Add($s) }; $cbS.SelectedIndex = 0; $f.Controls.Add($cbS)
+    & $mk 'Warranty (days):' 16 96
+    $nd = New-Object System.Windows.Forms.NumericUpDown; $nd.SetBounds(130, 92, 80, 28); $nd.Minimum = 0; $nd.Maximum = 730; $nd.Value = $days; $f.Controls.Add($nd)
+    & $mk 'Copies:' 240 96
+    $nc = New-Object System.Windows.Forms.NumericUpDown; $nc.SetBounds(300, 92, 60, 28); $nc.Minimum = 1; $nc.Maximum = 5; $nc.Value = 1; $f.Controls.Add($nc)
+    $prev = New-Object System.Windows.Forms.PictureBox; $prev.SetBounds(16, 140, 514, 220); $prev.BorderStyle = 'FixedSingle'; $prev.BackColor = [System.Drawing.Color]::FromArgb(244, 245, 247); $prev.SizeMode = 'Zoom'; $f.Controls.Add($prev)
+    $bPrint = New-EFButton 'Print sticker' $null; $bPrint.SetPrimary($EFRed); $bPrint.SetBounds(300, 376, 130, 38); $f.Controls.Add($bPrint)
+    $bClose = New-EFButton 'Close' $null; $bClose.SetBounds(440, 376, 90, 38); $bClose.Add_Click({ $f.Close() }); $f.Controls.Add($bClose)
+
+    $logo = $null
+    if ($script:LogoPath) { try { $logo = [System.Drawing.Image]::FromFile($script:LogoPath) } catch {} }
+    $draw = {
+        param($g, [System.Drawing.RectangleF]$r, [int]$wd)
+        $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
+        $g.FillRectangle([System.Drawing.Brushes]::White, $r)
+        $pad = $r.Height * 0.07
+        $x = $r.X + $pad; $y = $r.Y + $pad; $w = $r.Width - 2 * $pad; $h = $r.Height - 2 * $pad
+        $logoH = $h * 0.30
+        if ($logo) { $lw = [math]::Min($w, $logoH * $logo.Width / $logo.Height); $g.DrawImage($logo, [single]$x, [single]$y, [single]$lw, [single]$logoH) }
+        else { $g.DrawString('ELECTRONIC FIX', (New-Object System.Drawing.Font('Segoe UI', [single]($logoH * 0.55), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::World)), (New-Object System.Drawing.SolidBrush($EFRed)), [single]$x, [single]$y) }
+        $line = $h * 0.14
+        $fB = New-Object System.Drawing.Font('Segoe UI', [single]($line * 0.78), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::World)
+        $fR = New-Object System.Drawing.Font('Segoe UI', [single]($line * 0.7), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::World)
+        $ty = $y + $logoH + $h * 0.04
+        $fmt = New-Object System.Drawing.StringFormat; $fmt.Trimming = 'EllipsisCharacter'; $fmt.FormatFlags = 'NoWrap'
+        $g.DrawString(("Serviced " + (Get-Date -Format 'MMM d, yyyy')), $fB, [System.Drawing.Brushes]::Black, (New-Object System.Drawing.RectangleF($x, $ty, $w, $line)), $fmt); $ty += $line
+        if ($wd -gt 0) { $g.DrawString(("Warranty until " + (Get-Date).AddDays($wd).ToString('MMM d, yyyy')), $fB, [System.Drawing.Brushes]::Black, (New-Object System.Drawing.RectangleF($x, $ty, $w, $line)), $fmt); $ty += $line }
+        $g.DrawString([string]$i.Phone, $fR, [System.Drawing.Brushes]::Black, (New-Object System.Drawing.RectangleF($x, $ty, $w, $line)), $fmt); $ty += $line
+        $g.DrawString(($i.Web -replace '^https?://', ''), $fR, [System.Drawing.Brushes]::Black, (New-Object System.Drawing.RectangleF($x, $ty, $w, $line)), $fmt)
+        $fB.Dispose(); $fR.Dispose()
+    }
+    $refresh = {
+        $sz = $sizes[[string]$cbS.SelectedItem]
+        $pw = 600; $ph = [int]($pw * $sz[1] / $sz[0])
+        $bmp = New-Object System.Drawing.Bitmap($pw, $ph)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        & $draw $g (New-Object System.Drawing.RectangleF(0, 0, $pw, $ph)) ([int]$nd.Value)
+        $g.Dispose()
+        if ($prev.Image) { $prev.Image.Dispose() }
+        $prev.Image = $bmp
+    }
+    $cbS.Add_SelectedIndexChanged($refresh)
+    $nd.Add_ValueChanged($refresh)
+    $bPrint.Add_Click({
+        $sz = $sizes[[string]$cbS.SelectedItem]
+        $doc = New-Object System.Drawing.Printing.PrintDocument
+        $doc.DocumentName = 'Electronic Fix service sticker'
+        $doc.PrinterSettings.PrinterName = [string]$cbP.SelectedItem
+        $doc.PrinterSettings.Copies = [int16]$nc.Value
+        $doc.DefaultPageSettings.PaperSize = New-Object System.Drawing.Printing.PaperSize('EF sticker', [int]($sz[0] * 100), [int]($sz[1] * 100))
+        $doc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
+        $doc.DefaultPageSettings.Landscape = $false
+        $doc.OriginAtMargins = $false
+        $wdv = [int]$nd.Value
+        $doc.Add_PrintPage({
+            param($s, $e)
+            $r = New-Object System.Drawing.RectangleF(0, 0, [single]($sz[0] * 100), [single]($sz[1] * 100))
+            & $draw $e.Graphics $r $wdv
+            $e.HasMorePages = $false
+        })
+        try {
+            $doc.Print()
+            if ($wdv -gt 0) { Save-WarrantyRecord ((Get-Date).AddDays($wdv)) }
+            Add-FixEntry INFO ("Service sticker printed" + $(if ($wdv -gt 0) { " - warranty until " + (Get-Date).AddDays($wdv).ToString('MMM d, yyyy') } else { '' }))
+            Set-Status 'Sticker sent to the printer.'
+            $f.Close()
+        } catch { [void][Windows.Forms.MessageBox]::Show("Could not print: $($_.Exception.Message)", 'Service sticker') }
+    })
+    $f.Add_Shown($refresh)
+    [void]$f.ShowDialog()
+    if ($logo) { $logo.Dispose() }
+    $f.Dispose()
+}
+
+function Save-WarrantyRecord([datetime]$Until) {
+    try {
+        Confirm-RegKey $script:EfKey
+        New-ItemProperty -LiteralPath $script:EfKey -Name 'WarrantyUntil' -Value ($Until.ToString('yyyy-MM-dd')) -PropertyType String -Force | Out-Null
+    } catch {}
+}
+
+function Get-WarrantyLine {
+    $cur = Get-ItemProperty -LiteralPath $script:EfKey -ErrorAction SilentlyContinue
+    if (-not $cur -or -not $cur.WarrantyUntil) { return $null }
+    try { $u = [datetime]::ParseExact([string]$cur.WarrantyUntil, 'yyyy-MM-dd', $null) } catch { return $null }
+    if ($u -ge (Get-Date).Date) { return [pscustomobject]@{ Status = 'PASS'; Text = "Under Electronic Fix warranty until $($u.ToString('MMM d, yyyy'))" } }
+    return [pscustomobject]@{ Status = 'INFO'; Text = "Warranty ended $($u.ToString('MMM d, yyyy'))" }
+}
+
 # ================================================================== UI
 $tests = [ordered]@{
     'System information'       = 'Test-SystemInfo'
@@ -5924,6 +6260,7 @@ $script:FixSections = [ordered]@{
     'Network'            = @('Network troubleshooter', 'Flush DNS', 'Reset network')
 }
 $script:ToolSections = [ordered]@{
+    'Pickup'        = @('Quality check before pickup', 'Counter screen for the customer', 'Print service sticker...', 'Clean exit (remove our leftovers)')
     'Customer data' = @('Back up customer data...', 'Restore from backup...')
     'Software'      = @('Install apps...', 'Update everything')
     'Windows'       = @('Before-reinstall rescue...', 'Reset or reinstall Windows...', 'After reinstall: put things back...', 'Memory test (restarts PC)', 'Add Electronic Fix to Windows...')
@@ -5931,6 +6268,10 @@ $script:ToolSections = [ordered]@{
 }
 
 Register-Action 'FULL SERVICE (one click)' { Invoke-FullService } 'everything one click full service tune up'
+Register-Action 'Quality check before pickup' { Invoke-QualityCheck } 'quality check qc pickup ready handover'
+Register-Action 'Counter screen for the customer' { Show-CounterScreen } 'counter screen customer show summary pickup'
+Register-Action 'Print service sticker...' { Show-ServiceSticker } 'sticker label print warranty dymo brother'
+Register-Action 'Clean exit (remove our leftovers)' { Invoke-CleanExit } 'clean exit leftovers remove tool traces'
 Register-Action 'Overnight mode...' { Show-OvernightMode } 'overnight night unattended updates restart memory test defender full scan'
 Register-Action 'Before-reinstall rescue...' { Show-RescueSheet } 'rescue reinstall reset product key bitlocker wifi passwords office printers'
 Register-Action 'After reinstall: put things back...' { Show-RescueRestore } 'restore reinstall wifi apps programs put back'
@@ -6213,7 +6554,7 @@ function Build-SettingsPage {
     $script:SettingsFields = @{}
     $y = 2
     [void](New-Caption $pg 'Shop' $y); $y += 24
-    foreach ($f in @(@('ShopName', 'Shop name'), @('ShopPhone', 'Phone'), @('ShopWebsite', 'Website'), @('ShopHours', 'Hours'))) {
+    foreach ($f in @(@('ShopName', 'Shop name'), @('ShopPhone', 'Phone'), @('ShopWebsite', 'Website'), @('ShopHours', 'Hours'), @('WarrantyDays', 'Warranty days (for service stickers)'))) {
         $l = New-Label $f[1] 9 'Regular' $cMuted
         $l.Location = New-Object System.Drawing.Point(4, $y); $pg.Controls.Add($l); $y += 20
         $t = New-Object System.Windows.Forms.TextBox
@@ -6283,6 +6624,8 @@ function Build-SettingsPage {
 function Save-SettingsPage {
     try {
         foreach ($k in 'ShopName', 'ShopPhone', 'ShopWebsite', 'ShopHours', 'UpdateUrl') { Set-SettingValue $k ($script:SettingsFields[$k].Text.Trim()) }
+        $wd = 0
+        if ([int]::TryParse($script:SettingsFields['WarrantyDays'].Text.Trim(), [ref]$wd) -and $wd -ge 0) { Set-SettingValue 'WarrantyDays' $wd }
         foreach ($k in 'ShowRecommendationsOnCustomerReport', 'FullServiceAddSupportInfo') { Set-SettingValue $k ([bool]$script:SettingsFields[$k].Checked) }
         $grid = $script:SettingsFields['Prices']
         [void]$grid.EndEdit()
@@ -6863,6 +7206,7 @@ function Invoke-NewCustomer {
     $script:BatteryReportHtml = $null; $script:LastHead = ''; $script:Model = ''
     $script:Facts = @{}; $script:CustomerName = ''; $script:TicketDevice = ''; $customerLabel.Text = ''
     $script:StepDone = @($false, $false, $false, $false); Update-Steps
+    $script:CleanExitDone = $false
     foreach ($c in $script:MalwareChecks) { $c.Checked = $false }
     Clear-Results
     Show-Welcome
@@ -6891,6 +7235,8 @@ function Show-Welcome {
     if ($rec) {
         $out.AddHeader('Returning computer')
         $out.AddRow('INFO', 'Serviced by Electronic Fix before', $rec)
+        $wl = Get-WarrantyLine
+        if ($wl) { $out.AddRow($wl.Status, $wl.Text, 'Check whether today''s problem relates to the earlier repair') }
     }
     $out.AddHeader('Getting started')
     $out.AddRow('INFO', '1. Diagnose', 'Check page: pick Check-in, tick the tests, Run checkup')
@@ -6929,5 +7275,5 @@ $form.Add_Shown({
         } elseif ($ovn -and -not $ovn.Imported) { [void](Import-OvernightResults -AskRecheck) }
     } catch {}
 })
-$form.Add_FormClosed({ $netTimer.Stop(); $monTimer.Stop(); $script:CancelReq = $true })
+$form.Add_FormClosed({ $netTimer.Stop(); $monTimer.Stop(); $script:CancelReq = $true; Invoke-DeleteOnExit })
 [void]$form.ShowDialog()
