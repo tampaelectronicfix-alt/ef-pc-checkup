@@ -676,7 +676,7 @@ public class EFStepBar : Control {
     exit
 }
 
-$script:Version = '9.0'
+$script:Version = '9.1'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -3150,6 +3150,16 @@ requestAnimationFrame(frame);}
 </script></body></html>
 '@
 
+# Edge/Chrome hand the window to another process and the first one exits, so the test
+# window is found by its own profile folder instead of the process that was started.
+function Get-GpuTestProcs {
+    @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -like '*ef-gpu-profile*' })
+}
+function Stop-GpuTestBrowser {
+    foreach ($p in (Get-GpuTestProcs)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }
+}
+
 function Show-GpuStressTest {
     $browser = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
                  "$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") |
@@ -3180,13 +3190,12 @@ function Show-GpuStressTest {
     $log = New-Object System.Windows.Forms.ListBox; $log.Size = New-Object System.Drawing.Size(388, 160); $log.Location = New-Object System.Drawing.Point(14, 184)
     $f.Controls.AddRange(@($lblDur, $dur, $bStart, $bStop, $big, $log))
 
-    $state = @{ Proc = $null; Start = $null; End = $null; MaxLoad = $null; MaxTemp = $null; Tdr = 0; Samples = 0; Running = $false }
+    $state = @{ Start = $null; End = $null; MaxLoad = $null; MaxTemp = $null; Tdr = 0; Samples = 0; Running = $false; Missing = 0 }
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 3000
     $stopAll = {
         $timer.Stop()
-        if ($state.Proc) { Start-Process taskkill.exe -ArgumentList "/PID $($state.Proc.Id) /T /F" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue }
-        $state.Proc = $null
+        Stop-GpuTestBrowser
         $state.Running = $false
         $bStart.Enabled = $true; $bStop.Enabled = $false
     }
@@ -3204,16 +3213,20 @@ function Show-GpuStressTest {
         [void]$log.Items.Add(("{0:HH:mm:ss}  load {1}  temp {2}  crashes {3}" -f (Get-Date), $lTxt, $tTxt, $state.Tdr))
         $log.TopIndex = $log.Items.Count - 1
         if ($state.Tdr -gt 0) { $big.ForeColor = $EFRed }
-        if ($state.Proc -and $state.Proc.HasExited -and $state.Samples -gt 2) { [void]$log.Items.Add('Browser window was closed.'); & $stopAll; return }
+        if ($state.Samples -gt 3) {
+            if ((Get-GpuTestProcs).Count -gt 0) { $state.Missing = 0 } else { $state.Missing++ }
+            if ($state.Missing -ge 2) { [void]$log.Items.Add('Test window was closed.'); & $stopAll; return }
+        }
         if ((Get-Date) -ge $state.End) { & $stopAll; [void]$log.Items.Add('Finished.') }
     })
     $bStart.Add_Click({
         $mins = [int]$dur.SelectedItem
         $argsList = "--kiosk `"file:///$($html -replace '\\', '/')`" --edge-kiosk-type=fullscreen --start-fullscreen --no-first-run --disable-gpu-vsync --disable-frame-rate-limit --user-data-dir=`"$profileDir`""
-        $state.Proc = Start-Process -FilePath $browser -ArgumentList $argsList -PassThru
+        Stop-GpuTestBrowser
+        Start-Process -FilePath $browser -ArgumentList $argsList
         $state.Start = Get-Date
         $state.End = (Get-Date).AddMinutes($mins)
-        $state.Running = $true; $state.Samples = 0; $state.MaxLoad = $null; $state.MaxTemp = $null; $state.Tdr = 0
+        $state.Running = $true; $state.Samples = 0; $state.Missing = 0; $state.MaxLoad = $null; $state.MaxTemp = $null; $state.Tdr = 0
         $big.ForeColor = [System.Drawing.Color]::Black
         $bStart.Enabled = $false; $bStop.Enabled = $true
         [void]$log.Items.Add("Started for $mins minutes.")
@@ -3224,6 +3237,7 @@ function Show-GpuStressTest {
     $f.Add_FormClosing({ if ($state.Running) { & $stopAll } })
     [void]$f.ShowDialog()
     $timer.Dispose()
+    Stop-GpuTestBrowser
     if ($state.Samples -lt 3) { return }
     $ran = [math]::Round(((Get-Date) - $state.Start).TotalMinutes, 1)
     $detail = "$ran min"
