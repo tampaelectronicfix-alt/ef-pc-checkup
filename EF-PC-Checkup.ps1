@@ -670,13 +670,46 @@ public class EFStepBar : Control {
         }
     }
 }
+
+// Short CPU benchmark: counts simple integer + floating point work per second
+public static class EFBench {
+    static long total;
+    static int running;
+    static double seconds;
+    public static bool IsDone { get { return System.Threading.Thread.VolatileRead(ref running) == 0; } }
+    public static double OpsPerSecond { get { return seconds > 0 ? System.Threading.Interlocked.Read(ref total) / seconds : 0; } }
+    public static void Start(int threads, int ms) {
+        total = 0; seconds = ms / 1000.0; running = threads;
+        for (int t = 0; t < threads; t++) {
+            System.Threading.Thread th = new System.Threading.Thread(delegate () {
+                long ops = 0;
+                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                uint x = 2463534242u; double f = 1.0001;
+                while (sw.ElapsedMilliseconds < ms) {
+                    for (int i = 0; i < 4096; i++) {
+                        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                        f = f * 1.0000001 + (x & 1023) * 1e-9;
+                        if (f > 2.0) f -= 1.0;
+                    }
+                    ops += 4096;
+                }
+                if (f == 12345.678 && x == 7) ops++;
+                System.Threading.Interlocked.Add(ref total, ops);
+                System.Threading.Interlocked.Decrement(ref running);
+            });
+            th.IsBackground = true;
+            th.Priority = System.Threading.ThreadPriority.AboveNormal;
+            th.Start();
+        }
+    }
+}
 '@ -ReferencedAssemblies System.Windows.Forms, System.Drawing -ErrorAction Stop
 } catch {
     [void][System.Windows.Forms.MessageBox]::Show("The tool's display parts failed to load:`r`n`r`n$($_.Exception.Message)", 'Electronic Fix - PC Checkup')
     exit
 }
 
-$script:Version = '9.1'
+$script:Version = '10.0'
 $script:ScriptPath = $PSCommandPath
 if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
 $script:HealthScore = $null
@@ -1383,7 +1416,9 @@ function Compare-Snapshot {
         $now = [double]$script:Metrics[$m.Name].Value
         $better = (($m.Better -eq 'lower') -and ($now -lt $was)) -or (($m.Better -eq 'higher') -and ($now -gt $was))
         $text = "{0}: {1} -> {2}" -f $m.Name, $was, $now
-        if ($now -eq $was) { $st = 'INFO'; $word = 'Same' }
+        # benchmarks wobble a few percent from run to run - small changes count as the same
+        $noisy = ($m.Name -match 'Speed score|Processor score|speed \(MB/s\)|Startup time') -and $was -ne 0 -and ([math]::Abs($now - $was) / [math]::Abs($was)) -lt 0.05
+        if ($now -eq $was -or $noisy) { $st = 'INFO'; $word = 'Same' }
         elseif ($better)   { $st = 'PASS'; $word = 'Better' }
         else               { $st = 'WARN'; $word = 'Worse' }
         Write-Result $st "$text ($word)"
@@ -2391,6 +2426,7 @@ function Get-TextSummary {
     foreach ($h in $hwFail) { $t += " - FAILED: $($h.Text)$nl" }
     $fx = @($script:FixLog | Where-Object { $_.Status -eq 'FIX' })
     if ($fx.Count -gt 0) { $t += "Work performed:$nl"; foreach ($x in $fx) { $t += " - $($x.Text)$nl" } }
+    foreach ($wn in @(Get-SpeedHighlights)) { $t += "$wn$nl" }
     if ($script:Compare.Count -gt 0) {
         $t += "Before/after:$nl"
         foreach ($c in $script:Compare) { if ($c.Result -ne 'Same') { $t += " - $($c.Name): $($c.Before) -> $($c.After)$nl" } }
@@ -2966,13 +3002,15 @@ function Invoke-UpdateEverything {
 }
 
 # ================================================================== FULL SERVICE
-function Invoke-FullService {
+function Invoke-FullService([switch]$NoAsk) {
     $msg = "Run the Electronic Fix full service?`r`n`r`n" +
            "1. Create a restore point`r`n2. Cleaner (default items - browsers should be closed)`r`n3. Turn off ads, tips and pop-ups (not notifications or Game Bar)`r`n" +
            "4. Turn off common startup apps (Spotify, Steam, Discord, Teams...)`r`n5. Power plan to Balanced if on Power saver`r`n6. Flush DNS`r`n7. Add Electronic Fix support info and desktop shortcut`r`n8. Run the full checkup`r`n`r`n" +
            "Takes about 5-10 minutes."
-    $r = $script:Ask.Show($msg, 'Full service', 'YesNo', 'Question')
-    if ("$r" -ne 'Yes') { return }
+    if (-not $NoAsk) {
+        $r = $script:Ask.Show($msg, 'Full service', 'YesNo', 'Question')
+        if ("$r" -ne 'Yes') { return }
+    }
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
 
     & $FixRestorePoint
@@ -4527,6 +4565,10 @@ function Show-ExtensionRemover {
 
 # ================================================================== WINDOWS RESET HELPER
 function Show-ResetHelper {
+    if (-not (Test-Path -LiteralPath (Join-Path (Get-ReportFolder) 'Rescue'))) {
+        $r0 = $script:Ask.Show("Save a before-reinstall rescue sheet first?`r`n`r`nIt writes down the Windows key, BitLocker keys, Wi-Fi passwords, printers and programs so you can set the PC back up.", 'Reset or reinstall Windows', 'YesNo', 'Question')
+        if ("$r0" -eq 'Yes') { Show-RescueSheet }
+    }
     $f = New-Object System.Windows.Forms.Form
     $f.Text = 'Electronic Fix - Reset or reinstall Windows'
     $f.Size = New-Object System.Drawing.Size(520, 440)
@@ -4699,6 +4741,7 @@ function Get-CustomerSectionName([string]$s) {
     switch -Wildcard ($s) {
         'System Information*'  { return 'Computer details' }
         'Performance*'         { return 'Speed & performance' }
+        'Speed Score*'         { return 'Speed' }
         'Temperatures*'        { return 'Temperatures' }
         'Drivers*'             { return 'Drivers' }
         'Network*'             { return 'Internet & Wi-Fi' }
@@ -4833,6 +4876,10 @@ header.logo img{height:64px}header.logo p{margin:0;font-size:20px;color:#cc0000;
             [void]$cb.AppendLine("<div class='sec'><span>$(& $enc $label)</span>$w</div>")
         }
     }
+    $wins = @(Get-SpeedHighlights)
+    if ($wins.Count -gt 0) {
+        [void]$cb.AppendLine("<div class='overall' style='background:#1e9e5a'>" + (($wins | ForEach-Object { & $enc $_ }) -join '<br>') + '</div>')
+    }
     if ($script:Compare.Count -gt 0) {
         [void]$cb.AppendLine('<h2>Before &amp; after our work</h2><table class="ba"><tr><th></th><th>Before</th><th>After</th><th></th></tr>')
         foreach ($c in $script:Compare) {
@@ -4869,10 +4916,795 @@ header.logo img{height:64px}header.logo p{margin:0;font-size:20px;color:#cc0000;
     Start-Process $custPath
 }
 
+# ================================================================== SPEED SCORE (v10)
+function Invoke-CpuBench([int]$Threads, [int]$Ms) {
+    [EFBench]::Start($Threads, $Ms)
+    while (-not [EFBench]::IsDone) { Start-Sleep -Milliseconds 100; [System.Windows.Forms.Application]::DoEvents() }
+    return [int][math]::Round([EFBench]::OpsPerSecond / 100000)
+}
+
+# Windows logs how long each start-up took (until the desktop is ready and settled)
+function Get-StartupTime {
+    try { $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 } -MaxEvents 1 -ErrorAction Stop }
+    catch { return $null }
+    try {
+        $x = [xml]$ev.ToXml()
+        $bt = ($x.Event.EventData.Data | Where-Object { $_.Name -eq 'BootTime' } | Select-Object -First 1).'#text'
+        if (-not $bt) { return $null }
+        $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+        return [pscustomobject]@{ Seconds = [int][math]::Round([double]$bt / 1000); When = $ev.TimeCreated; Fresh = ($ev.TimeCreated -gt $boot) }
+    } catch { return $null }
+}
+
+function Get-SpeedWord([int]$Score) {
+    if ($Score -ge 90) { return 'Fast' }
+    if ($Score -ge 60) { return 'OK' }
+    return 'Slow'
+}
+
+function Test-SpeedScore {
+    Write-Result HEAD 'Speed Score'
+    Set-Status 'Speed score: processor, one core (3 sec)...'
+    $single = Invoke-CpuBench 1 3000
+    $cores = [Environment]::ProcessorCount
+    Set-Status "Speed score: processor, all $cores threads (3 sec)..."
+    $multi = Invoke-CpuBench $cores 3000
+
+    $seq = $null; $rnd = $null
+    $winsat = Join-Path $env:SystemRoot 'System32\winsat.exe'
+    $letter = $env:SystemDrive.TrimEnd(':')
+    if (Test-Path $winsat) {
+        Set-Status 'Speed score: drive, reading large files...'
+        $r = Invoke-Hidden $winsat "disk -drive $letter -seq -read"
+        if ($r.Output -match '([\d\.]+)\s+MB/s') { $seq = [math]::Round([double]$matches[1]) }
+        Set-Status 'Speed score: drive, reading small files...'
+        $r = Invoke-Hidden $winsat "disk -drive $letter -ran -read"
+        if ($r.Output -match '([\d\.]+)\s+MB/s') { $rnd = [math]::Round([double]$matches[1], 1) }
+    }
+
+    # Score: 100 = a typical modern laptop with an SSD
+    $parts = @(@($single, 1500, 0.30), @($multi, 6000, 0.20))
+    if ($null -ne $seq) { $parts += , @($seq, 500, 0.20) }
+    if ($null -ne $rnd) { $parts += , @($rnd, 40, 0.30) }
+    $sum = 0.0; $wsum = 0.0
+    foreach ($p in $parts) {
+        $ratio = [math]::Min(5.0, [math]::Max(0.02, [double]$p[0] / [double]$p[1]))
+        $sum += $p[2] * [math]::Log($ratio); $wsum += $p[2]
+    }
+    $score = [int][math]::Round(100 * [math]::Exp($sum / $wsum))
+
+    Write-Result INFO "Processor: $single (one core), $multi (all $cores threads)"
+    if ($null -ne $seq) { Write-Result INFO "Drive: $seq MB/s large files, $rnd MB/s small files" }
+    else { Write-Result INFO 'Drive speed: not measured (Windows speed tool missing)' }
+    $word = Get-SpeedWord $score
+    if ($score -ge 60) { Write-Result PASS "Speed score: $score ($word - 100 is a typical modern laptop with an SSD)" }
+    else { Write-Result WARN "Speed score: $score ($word - 100 is a typical modern laptop with an SSD)" }
+    if ($null -ne $rnd -and $rnd -lt 5) {
+        Write-Result WARN 'Small-file speed is very low - this is a hard drive, not an SSD. An SSD upgrade makes it 3-5x faster.'
+        $script:Facts['HDD'] = $true
+    }
+
+    Set-Metric 'Speed score' $score 'higher'
+    Set-Metric 'Processor score (one core)' $single 'higher'
+    Set-Metric 'Processor score (all cores)' $multi 'higher'
+    if ($null -ne $seq) { Set-Metric 'Disk read speed (MB/s)' $seq 'higher'; $script:Facts['SeqRead'] = $seq }
+    if ($null -ne $rnd) { Set-Metric 'Small-file speed (MB/s)' $rnd 'higher' }
+
+    $st = Get-StartupTime
+    if (-not $st) {
+        Write-Result INFO 'Startup time: Windows has not recorded one yet'
+    } elseif (-not $st.Fresh -and $rbOut.Checked) {
+        Write-Result WARN "Startup time: not measured since the last restart (last: $($st.Seconds) s). Restart, wait 2 minutes, then re-check for a fresh before / after."
+    } else {
+        $txt = "Startup time: $($st.Seconds) seconds"
+        if (-not $st.Fresh) { $txt += " (measured $($st.When.ToString('MMM d')))" }
+        if ($st.Seconds -gt 90) { Write-Result WARN "$txt - slow (a healthy PC with an SSD starts in 20-40 seconds)" }
+        elseif ($st.Seconds -gt 50) { Write-Result INFO "$txt - a little slow" }
+        else { Write-Result PASS $txt }
+        Set-Metric 'Startup time (seconds)' $st.Seconds 'lower'
+    }
+}
+
+# Plain-English speed wins for the customer report and notes
+function Get-SpeedHighlights {
+    $out = @()
+    $boot = $script:Compare | Where-Object { $_.Name -eq 'Startup time (seconds)' } | Select-Object -First 1
+    if ($boot -and $boot.After -gt 0 -and $boot.After -lt $boot.Before) {
+        $ratio = $boot.Before / $boot.After
+        if ($ratio -ge 1.3) { $out += ('Starts up {0:0.0}x faster ({1} seconds -> {2} seconds)' -f $ratio, $boot.Before, $boot.After) }
+        else { $out += ('Starts up {0} seconds faster ({1} -> {2} seconds)' -f ($boot.Before - $boot.After), $boot.Before, $boot.After) }
+    }
+    $sc = $script:Compare | Where-Object { $_.Name -eq 'Speed score' } | Select-Object -First 1
+    if ($sc -and $sc.Before -gt 0 -and $sc.After -gt $sc.Before) {
+        $pct = [math]::Round(($sc.After - $sc.Before) * 100 / $sc.Before)
+        if ($pct -ge 3) { $out += ('Speed score up {0}% ({1} -> {2})' -f $pct, $sc.Before, $sc.After) }
+    }
+    return $out
+}
+
+# ================================================================== BEFORE-REINSTALL RESCUE (v10)
+function ConvertFrom-DigitalProductId([byte[]]$Id) {
+    if (-not $Id -or $Id.Length -lt 67) { return $null }
+    $k = [byte[]]$Id[52..66]
+    $isWin8 = [int]([math]::Floor($k[14] / 6)) -band 1
+    $k[14] = [byte](($k[14] -band 0xF7) -bor (($isWin8 -band 2) * 4))
+    $chars = 'BCDFGHJKMPQRTVWXY2346789'
+    $out = ''
+    $last = 0
+    for ($j = 24; $j -ge 0; $j--) {
+        $cur = 0
+        for ($y = 14; $y -ge 0; $y--) {
+            $cur = $cur * 256 + $k[$y]
+            $k[$y] = [byte][math]::Floor($cur / 24)
+            $cur = $cur % 24
+        }
+        $out = $chars[$cur] + $out
+        $last = $cur
+    }
+    if ($isWin8 -eq 1) { $s = $out.Substring(1); $out = $s.Substring(0, $last) + 'N' + $s.Substring($last) }
+    return (($out -split '(.{5})' | Where-Object { $_ }) -join '-')
+}
+
+function Get-RescueData([switch]$Drivers, [string]$Folder) {
+    $d = [ordered]@{}
+    $enc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+
+    Set-Status 'Rescue: computer details...'
+    $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue
+    $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $spec = @(
+        @('Computer', "$($cs.Manufacturer) $($cs.Model)"), @('Serial number', $bios.SerialNumber), @('Computer name', $env:COMPUTERNAME),
+        @('Processor', $cpu.Name), @('Memory', ('{0:N0} GB' -f ($cs.TotalPhysicalMemory / 1GB))),
+        @('Windows', "$($os.Caption) $($cv.DisplayVersion) (build $($os.BuildNumber))"), @('Installed on', $os.InstallDate.ToString('MMM d, yyyy')))
+    foreach ($dk in @(Get-PhysicalDisk -ErrorAction SilentlyContinue)) { $spec += , @('Drive', ('{0} - {1:N0} GB {2}' -f $dk.FriendlyName, ($dk.Size / 1GB), $dk.MediaType)) }
+    foreach ($g in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) { $spec += , @('Graphics', $g.Name) }
+    $d['Computer'] = $spec
+
+    Set-Status 'Rescue: Windows key and activation...'
+    $win = @()
+    $oem = (Get-CimInstance SoftwareLicensingService -ErrorAction SilentlyContinue).OA3xOriginalProductKey
+    if ($oem) { $win += , @('Key stored in the BIOS', $oem) } else { $win += , @('Key stored in the BIOS', 'none') }
+    $inst = $null
+    try { $inst = ConvertFrom-DigitalProductId ([byte[]]$cv.DigitalProductId) } catch {}
+    if ($inst) { $win += , @('Installed key', "$inst  (if this is a generic key, the PC uses a digital license)") }
+    $lic = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($lic) {
+        $stTxt = switch ([int]$lic.LicenseStatus) { 1 { 'Activated' } 0 { 'NOT activated' } default { "status $($lic.LicenseStatus)" } }
+        $chan = 'unknown'
+        if ($lic.Description -match 'RETAIL') { $chan = 'Retail (key can move to another PC)' }
+        elseif ($lic.Description -match 'OEM') { $chan = 'OEM (tied to this PC - reactivates by itself after a reinstall)' }
+        elseif ($lic.Description -match 'VOLUME') { $chan = 'Volume / business' }
+        $win += , @('Activation', $stTxt)
+        $win += , @('License type', $chan)
+        $win += , @('Edition to reinstall', $lic.Name -replace '^Windows\(R\),\s*', '')
+    }
+    $d['Windows key and activation'] = $win
+
+    Set-Status 'Rescue: BitLocker recovery keys...'
+    $bl = @()
+    foreach ($v in @(Get-BitLockerVolume -ErrorAction SilentlyContinue)) {
+        if ($v.VolumeStatus -eq 'FullyDecrypted') { $bl += , @($v.MountPoint, 'Not encrypted'); continue }
+        $keys = @($v.KeyProtector | Where-Object { $_.KeyProtectorType -eq 'RecoveryPassword' })
+        if ($keys.Count -eq 0) { $bl += , @($v.MountPoint, "Encrypted ($($v.ProtectionStatus)) - NO recovery key found on the PC. Check the customer's Microsoft account.") }
+        foreach ($k in $keys) { $bl += , @($v.MountPoint, "Recovery key: $($k.RecoveryPassword)  (ID $($k.KeyProtectorId))") }
+    }
+    if ($bl.Count -eq 0) { $bl += , @('BitLocker', 'Not used, or could not be read') }
+    $d['BitLocker'] = $bl
+
+    Set-Status 'Rescue: user accounts...'
+    $acc = @()
+    $admins = @()
+    try { $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { ($_.Name -split '\\')[-1] }) } catch {}
+    $emails = @{}
+    foreach ($ic in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\IdentityStore\Cache' -ErrorAction SilentlyContinue)) {
+        foreach ($sub in @(Get-ChildItem (Join-Path $ic.PSPath 'IdentityCache') -ErrorAction SilentlyContinue)) {
+            $un = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).UserName
+            if ($un -and $un -match '@') { $emails[$sub.PSChildName] = $un }
+        }
+    }
+    foreach ($u in @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })) {
+        $kind = 'Local account'
+        if ("$($u.PrincipalSource)" -eq 'MicrosoftAccount') { $kind = 'Microsoft account' }
+        $mail = $emails["$($u.SID)"]; if ($mail) { $kind += " ($mail)" }
+        if ($admins -contains $u.Name) { $kind += ' - administrator' }
+        $acc += , @($u.Name, $kind)
+    }
+    $d['User accounts'] = $acc
+
+    Set-Status 'Rescue: Microsoft Office...'
+    $off = @()
+    $c2r = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction SilentlyContinue
+    if ($c2r) { $off += , @('Office installed', "$($c2r.ProductReleaseIds) - version $($c2r.VersionToReport)") }
+    foreach ($idk in @(Get-ChildItem 'HKCU:\Software\Microsoft\Office\16.0\Common\Identity\Identities' -ErrorAction SilentlyContinue)) {
+        $em = (Get-ItemProperty $idk.PSPath -ErrorAction SilentlyContinue).EmailAddress
+        if ($em) { $off += , @('Signed in to Office as', $em) }
+    }
+    foreach ($ospp in @("$env:ProgramFiles\Microsoft Office\Office16\OSPP.VBS", "${env:ProgramFiles(x86)}\Microsoft Office\Office16\OSPP.VBS", "$env:ProgramFiles\Microsoft Office\Office15\OSPP.VBS", "${env:ProgramFiles(x86)}\Microsoft Office\Office15\OSPP.VBS")) {
+        if (-not (Test-Path -LiteralPath $ospp)) { continue }
+        $r = Invoke-Hidden 'cscript.exe' "//nologo `"$ospp`" /dstatus"
+        $name = ''
+        foreach ($ln in ($r.Output -split "`r?`n")) {
+            if ($ln -match 'LICENSE NAME:\s*(.+)') { $name = $matches[1].Trim() }
+            if ($ln -match 'Last 5 characters of installed product key:\s*(\S+)') { $off += , @('Office key (last 5)', "$($matches[1]) - $name") }
+        }
+        break
+    }
+    if ($off.Count -eq 0) { $off += , @('Office', 'Not found') }
+    else { $off += , @('Note', 'Microsoft 365 comes back by signing in. Older Office needs its full key from the box, email or the customer''s Microsoft account.') }
+    $d['Microsoft Office'] = $off
+
+    Set-Status 'Rescue: Wi-Fi networks...'
+    $wifi = @()
+    $wf = Join-Path $Folder 'WiFi'
+    New-Item -ItemType Directory -Path $wf -Force | Out-Null
+    [void](Invoke-Hidden 'netsh.exe' ("wlan export profile key=clear folder=`"{0}`"" -f $wf))
+    foreach ($x in @(Get-ChildItem -LiteralPath $wf -Filter *.xml -ErrorAction SilentlyContinue)) {
+        try {
+            $xml = [xml](Get-Content -LiteralPath $x.FullName -Raw)
+            $nm = $xml.WLANProfile.name
+            $pw = $xml.WLANProfile.MSM.security.sharedKey.keyMaterial
+            if (-not $pw) { $pw = '(no password / work network)' }
+            $wifi += , @($nm, $pw)
+        } catch {}
+    }
+    if ($wifi.Count -eq 0) { $wifi += , @('Wi-Fi', 'No saved networks') }
+    $d['Wi-Fi networks and passwords'] = $wifi
+
+    Set-Status 'Rescue: printers and network...'
+    $pr = @()
+    $ports = @{}
+    foreach ($pt in @(Get-PrinterPort -ErrorAction SilentlyContinue)) { if ($pt.PrinterHostAddress) { $ports[$pt.Name] = $pt.PrinterHostAddress } }
+    $def = (Get-CimInstance Win32_Printer -Filter 'Default=TRUE' -ErrorAction SilentlyContinue).Name
+    foreach ($p in @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'PDF|XPS|OneNote|Fax' })) {
+        $where = $p.PortName; if ($ports[$p.PortName]) { $where = "network address $($ports[$p.PortName])" }
+        $t = "$($p.DriverName) - $where"; if ($p.Name -eq $def) { $t += ' - DEFAULT' }
+        $pr += , @($p.Name, $t)
+    }
+    if ($pr.Count -eq 0) { $pr += , @('Printers', 'None set up') }
+    $d['Printers'] = $pr
+
+    $net = @()
+    foreach ($ifc in @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.Dhcp -eq 'Disabled' -and $_.InterfaceAlias -notmatch 'Loopback|vEthernet|VMware|VirtualBox' })) {
+        $cfg = Get-NetIPConfiguration -InterfaceIndex $ifc.ifIndex -ErrorAction SilentlyContinue
+        $ip = @($cfg.IPv4Address | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" }) -join ', '
+        if ($ip) { $net += , @("$($ifc.InterfaceAlias) (fixed IP)", "IP $ip - gateway $($cfg.IPv4DefaultGateway.NextHop) - DNS $(@($cfg.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses }) -join ', ')") }
+    }
+    foreach ($dns in @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.ServerAddresses.Count -gt 0 -and $_.InterfaceAlias -notmatch 'Loopback|vEthernet' })) {
+        $ifc2 = Get-NetIPInterface -InterfaceIndex $dns.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        if ($ifc2 -and $ifc2.Dhcp -eq 'Enabled') {
+            $static = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($ifc2.InterfaceGuid)" -ErrorAction SilentlyContinue).NameServer
+            if ($static) { $net += , @("$($dns.InterfaceAlias) custom DNS", $static) }
+        }
+    }
+    foreach ($m in @(Get-ChildItem 'HKCU:\Network' -ErrorAction SilentlyContinue)) {
+        $net += , @("Mapped drive $($m.PSChildName.ToUpper()):", (Get-ItemProperty $m.PSPath).RemotePath)
+    }
+    if ($net.Count -eq 0) { $net += , @('Network', 'Automatic settings (nothing to write down)') }
+    $d['Network settings'] = $net
+
+    Set-Status 'Rescue: browsers...'
+    $br = @()
+    $prog = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice' -ErrorAction SilentlyContinue).ProgId
+    if ($prog) {
+        $bn = switch -Wildcard ($prog) { 'MSEdge*' { 'Microsoft Edge' } 'Chrome*' { 'Google Chrome' } 'Firefox*' { 'Firefox' } 'Brave*' { 'Brave' } 'Opera*' { 'Opera' } default { $prog } }
+        $br += , @('Default browser', $bn)
+    }
+    foreach ($up in Get-UserProfiles) {
+        foreach ($b in @(@('Chrome', 'AppData\Local\Google\Chrome\User Data'), @('Edge', 'AppData\Local\Microsoft\Edge\User Data'), @('Brave', 'AppData\Local\BraveSoftware\Brave-Browser\User Data'))) {
+            $ls = Join-Path $up.FullName (Join-Path $b[1] 'Local State')
+            if (-not (Test-Path -LiteralPath $ls)) { continue }
+            try {
+                $j = Get-Content -LiteralPath $ls -Raw -ErrorAction Stop | ConvertFrom-Json
+                foreach ($pp in $j.profile.info_cache.PSObject.Properties) {
+                    $who = $pp.Value.user_name; if (-not $who) { $who = 'not signed in (bookmarks are NOT synced)' } else { $who = "signed in as $who (bookmarks and passwords come back by signing in)" }
+                    $br += , @("$($b[0]) - $($up.Name) - $($pp.Value.name)", $who)
+                }
+            } catch {}
+        }
+    }
+    $d['Browsers'] = $br
+
+    Set-Status 'Rescue: installed programs...'
+    $apps = @(Get-InstalledApps | Sort-Object DisplayName)
+    $d['Installed programs'] = @($apps | ForEach-Object { , @([string]$_.DisplayName, ("{0} {1}" -f $_.Publisher, $_.DisplayVersion).Trim()) })
+    $wg = Get-Winget
+    if ($wg) {
+        Set-Status 'Rescue: saving the app list for reinstalling...'
+        [void](Invoke-Hidden $wg ("export -o `"{0}`" --accept-source-agreements" -f (Join-Path $Folder 'apps-winget.json')))
+    }
+
+    Set-Status 'Rescue: desktop picture...'
+    try {
+        $shell = New-Object -ComObject Shell.Application
+        $shell.MinimizeAll()
+        Start-Sleep -Milliseconds 1500
+        $scr = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bmp = New-Object System.Drawing.Bitmap($scr.Width, $scr.Height)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($scr.Location, [System.Drawing.Point]::Empty, $scr.Size)
+        $bmp.Save((Join-Path $Folder 'Desktop.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose(); $bmp.Dispose()
+        $shell.UndoMinimizeALL()
+        $form.Activate()
+    } catch {}
+    $desk = @()
+    foreach ($up in Get-UserProfiles) {
+        $dp = Join-Path $up.FullName 'Desktop'
+        $names = @(Get-ChildItem -LiteralPath $dp -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | ForEach-Object { $_.Name })
+        if ($names.Count -gt 0) { $desk += , @("$($up.Name) desktop ($($names.Count) items)", (Join-Short $names 40)) }
+    }
+    $d['Desktop'] = $desk
+
+    if ($Drivers) {
+        Set-Status 'Rescue: saving drivers (a few minutes)...'
+        $dd = Join-Path $Folder 'Drivers'
+        New-Item -ItemType Directory -Path $dd -Force | Out-Null
+        $p = Start-Process pnputil.exe -ArgumentList "/export-driver * `"$dd`"" -WindowStyle Hidden -PassThru
+        Wait-Process2 $p 'Rescue: saving drivers...'
+        $d['Drivers'] = @(, @('Saved', "$((Get-ChildItem -LiteralPath $dd -Directory -ErrorAction SilentlyContinue).Count) drivers in the Drivers folder - point Device Manager here after reinstalling"))
+    }
+    return $d
+}
+
+function Show-RescueSheet {
+    $items = @(
+        [pscustomobject]@{ Text = 'Windows key, activation, BitLocker keys, accounts, Office'; Detail = 'Always included'; Checked = $true }
+        [pscustomobject]@{ Text = 'Wi-Fi passwords, printers, network settings, browsers'; Detail = 'Always included'; Checked = $true }
+        [pscustomobject]@{ Text = 'Program list (and app list to reinstall them later)'; Detail = 'Always included'; Checked = $true }
+        [pscustomobject]@{ Text = 'Picture of the desktop'; Detail = 'Windows minimize for 2 seconds'; Checked = $true }
+        [pscustomobject]@{ Text = 'Drivers (for reinstalling without internet)'; Detail = 'A few minutes, 200 MB - 2 GB'; Checked = $false }
+    )
+    $sel = Show-Checklist -Title 'Before-reinstall rescue' -Columns 'What to save', 'Notes' -ApplyText 'Save rescue sheet' -Items $items `
+        -Intro "Writes down everything you'd need to set this PC back up after a reset or reinstall. Customer files are NOT copied - use Back up customer data for those.`r`nSaved to the USB drive under Reports\Rescue. It contains passwords and keys - keep it private and delete it after the job."
+    if ($null -eq $sel) { return }
+    $root = Join-Path (Get-ReportFolder) 'Rescue'
+    $folder = Join-Path $root ("{0} {1}" -f (Get-TicketKey), (Get-Date -Format 'yyyy-MM-dd HHmm'))
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+    $data = Get-RescueData -Drivers:([bool]$sel[4]) -Folder $folder
+    if (-not $sel[3]) { Remove-Item -LiteralPath (Join-Path $folder 'Desktop.png') -Force -ErrorAction SilentlyContinue }
+    $enc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+    $i = Get-ShopInfo
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>Rescue sheet - $(& $enc $env:COMPUTERNAME)</title><style>")
+    [void]$sb.Append("body{font-family:Segoe UI,Arial,sans-serif;color:#22262b;max-width:900px;margin:24px auto;padding:0 16px}h1{color:#cc0000;margin-bottom:2px}")
+    [void]$sb.Append(".sub{color:#6e747b;margin-bottom:18px}.warn{background:#fdf1f1;border-left:4px solid #cc0000;padding:10px 14px;margin:14px 0}")
+    [void]$sb.Append("h2{font-size:16px;margin:22px 0 6px;border-bottom:2px solid #eee;padding-bottom:4px}table{border-collapse:collapse;width:100%}")
+    [void]$sb.Append("td{padding:5px 8px;border-bottom:1px solid #f0f0f0;vertical-align:top;font-size:13px}td:first-child{width:34%;color:#5b6168}")
+    [void]$sb.Append("td.v{font-family:Consolas,monospace}img{max-width:100%;border:1px solid #ddd;margin-top:8px}@media print{.warn{break-inside:avoid}}</style></head><body>")
+    [void]$sb.Append("<h1>$(& $enc $i.Name) - Before-reinstall rescue sheet</h1><div class='sub'>$(& $enc $env:COMPUTERNAME) - $(Get-Date -Format 'MMM d, yyyy h:mm tt')</div>")
+    [void]$sb.Append("<div class='warn'><b>Private:</b> this sheet has Wi-Fi passwords, product keys and BitLocker recovery keys. Keep it with the job and delete it when the customer has their PC back.</div>")
+    foreach ($sec in $data.Keys) {
+        [void]$sb.Append("<h2>$(& $enc $sec)</h2><table>")
+        foreach ($row in @($data[$sec])) {
+            $cls = ''; if ($sec -match 'key|BitLocker|Wi-Fi') { $cls = " class='v'" }
+            [void]$sb.Append("<tr><td>$(& $enc $row[0])</td><td$cls>$(& $enc $row[1])</td></tr>")
+        }
+        [void]$sb.Append('</table>')
+    }
+    if (Test-Path -LiteralPath (Join-Path $folder 'Desktop.png')) { [void]$sb.Append("<h2>Desktop before the reinstall</h2><img src='Desktop.png' alt='Desktop'>") }
+    [void]$sb.Append("<h2>Putting it back</h2><table><tr><td>Wi-Fi and programs</td><td>Run PC Checkup on the reinstalled PC: Tools &gt; After reinstall: put things back, and pick this folder.</td></tr>")
+    [void]$sb.Append("<tr><td>Printers, mapped drives, accounts</td><td>Set up by hand from this sheet.</td></tr></table></body></html>")
+    $html = Join-Path $folder 'Rescue sheet.html'
+    Set-Content -LiteralPath $html -Value $sb.ToString() -Encoding UTF8
+    $form.Cursor = [System.Windows.Forms.Cursors]::Default
+    $blNote = ''
+    if (@($data['BitLocker'] | Where-Object { $_[1] -match 'NO recovery key' }).Count -gt 0) { $blNote = ' - WARNING: BitLocker is on but no recovery key was found' }
+    Add-FixEntry INFO "Before-reinstall rescue sheet saved: $folder$blNote"
+    Set-Status 'Rescue sheet saved.'
+    Start-Process $html
+}
+
+function Show-RescueRestore {
+    $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fb.Description = 'Pick the rescue folder for this computer (Reports\Rescue\...)'
+    $start = Join-Path (Get-ReportFolder) 'Rescue'
+    if (Test-Path -LiteralPath $start) { $fb.SelectedPath = $start }
+    if ($fb.ShowDialog() -ne 'OK') { return }
+    $src = $fb.SelectedPath
+    $wifiFiles = @(Get-ChildItem -LiteralPath (Join-Path $src 'WiFi') -Filter *.xml -ErrorAction SilentlyContinue)
+    $pk = @()
+    $wj = Join-Path $src 'apps-winget.json'
+    if (Test-Path -LiteralPath $wj) {
+        try {
+            $j = Get-Content -LiteralPath $wj -Raw | ConvertFrom-Json
+            foreach ($s in @($j.Sources)) { foreach ($p in @($s.Packages)) { if ($p.PackageIdentifier) { $pk += [string]$p.PackageIdentifier } } }
+        } catch {}
+    }
+    if ($wifiFiles.Count -eq 0 -and $pk.Count -eq 0) { [void]$script:Ask.Show('That folder has no Wi-Fi networks or app list. Pick the folder that has "Rescue sheet.html" in it.', 'Put things back'); return }
+    $skip = 'Microsoft\.(VCRedist|VCLibs|DotNet|WindowsAppRuntime|UI\.Xaml|Edge|EdgeWebView|AppInstaller|WindowsTerminal|DesktopAppInstaller)|^9N|^9W|^XP'
+    $items = @()
+    if ($wifiFiles.Count -gt 0) { $items += [pscustomobject]@{ Text = "Wi-Fi networks ($($wifiFiles.Count))"; Detail = (Join-Short @($wifiFiles | ForEach-Object { $_.BaseName -replace '^[^-]+-', '' }) 6); Checked = $true } }
+    $installed = @(Get-InstalledApps | ForEach-Object { $_.DisplayName })
+    foreach ($id in ($pk | Sort-Object -Unique)) {
+        $items += [pscustomobject]@{ Text = $id; Detail = 'App'; Checked = ($id -notmatch $skip) }
+    }
+    $sel = Show-Checklist -Title 'After reinstall: put things back' -Columns 'What', 'Details' -ApplyText 'Put back selected' -Items $items `
+        -Intro "Adds the saved Wi-Fi networks and reinstalls the ticked programs with Windows' app installer.`r`nWindows parts, runtimes and Store apps are unticked - they come back by themselves. Printers and accounts: see the rescue sheet."
+    if ($null -eq $sel) { return }
+    $n = 0; $okApps = @(); $badApps = @()
+    if ($wifiFiles.Count -gt 0) {
+        if ($sel[0]) {
+            foreach ($x in $wifiFiles) { [void](Invoke-Hidden 'netsh.exe' ("wlan add profile filename=`"{0}`" user=all" -f $x.FullName)) }
+            Add-FixEntry FIX "Wi-Fi networks put back: $($wifiFiles.Count)"
+        }
+        $n = 1
+    }
+    $todo = @()
+    for ($k = $n; $k -lt $items.Count; $k++) { if ($sel[$k]) { $todo += $items[$k].Text } }
+    if ($todo.Count -gt 0) {
+        $wg = Get-Winget
+        if (-not $wg) { [void]$script:Ask.Show("Windows' app installer (winget) isn't ready yet on this PC.`r`nUpdate 'App Installer' from the Microsoft Store, then try again.", 'Put things back'); return }
+        if (-not (Assert-Online 'download the programs')) { return }
+        Set-Status 'Refreshing the app catalogue...'
+        [void](Invoke-Hidden $wg 'source update')
+        $progress.Maximum = $todo.Count; $progress.Value = 0
+        foreach ($id in $todo) {
+            if ($script:CancelReq) { break }
+            $res = Install-OneApp ([pscustomobject]@{ Id = $id; Name = $id }) $wg
+            if ($res.Ok) { $okApps += $id } else { $badApps += "$id ($($res.Reason))" }
+            $progress.Value = [math]::Min($progress.Maximum, $progress.Value + 1)
+        }
+        if ($okApps.Count -gt 0) { Add-FixEntry FIX ("Programs reinstalled - $($okApps.Count): " + (Join-Short $okApps 10)) }
+        foreach ($b in $badApps) { Add-FixEntry WARN "Could not reinstall: $b" }
+    }
+    $sheet = Join-Path $src 'Rescue sheet.html'
+    if (Test-Path -LiteralPath $sheet) { Start-Process $sheet }
+    Set-Status "Put back: $($okApps.Count) programs, $($badApps.Count) failed. Printers and accounts are on the rescue sheet."
+}
+
+# ================================================================== OVERNIGHT MODE (v10)
+$script:OvnDir = Join-Path $env:ProgramData 'ElectronicFix\Overnight'
+$script:OvnState = Join-Path $script:OvnDir 'state.json'
+$script:OvnTask = 'Electronic Fix Overnight'
+
+# The overnight engine runs as a hidden Windows task (SYSTEM) at every start-up until it is done.
+$script:OvernightEngine = @'
+$ErrorActionPreference = 'Continue'
+$dir = Join-Path $env:ProgramData 'ElectronicFix\Overnight'
+$statePath = Join-Path $dir 'state.json'
+$logPath = Join-Path $dir 'overnight-log.txt'
+function Log([string]$m) { Add-Content -LiteralPath $logPath -Value ("{0:MMM d HH:mm:ss}  {1}" -f (Get-Date), $m) -Encoding UTF8 }
+$mutex = New-Object System.Threading.Mutex($false, 'Global\ElectronicFixOvernight')
+if (-not $mutex.WaitOne(0)) { exit }
+if (-not (Test-Path -LiteralPath $statePath)) { exit }
+$st = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+if ($st.Status -ne 'Running') { exit }
+function Save-State { $st | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $statePath -Encoding UTF8 }
+function Add-Result([string]$Status, [string]$Text) {
+    $st.Results = @($st.Results) + @([pscustomobject]@{ Status = $Status; Text = $Text })
+    Save-State; Log "$Status  $Text"
+}
+function Set-Current([string]$t) { $st.Current = $t; Save-State; Log $t }
+function Restart-Now([string]$Why) {
+    $st.Reboots = [int]$st.Reboots + 1
+    Save-State
+    Log "Restarting: $Why (restart $($st.Reboots))"
+    & shutdown.exe /r /t 30 /c "Electronic Fix overnight mode: restarting to $Why" /d p:2:17
+    exit
+}
+function Short([string[]]$n, [int]$max = 6) { if ($n.Count -le $max) { return ($n -join ', ') }; return (($n[0..($max - 1)] -join ', ') + " and $($n.Count - $max) more") }
+
+Log "---- engine started (restart count $($st.Reboots))"
+Start-Sleep -Seconds 60
+for ($w = 0; $w -lt 30; $w++) {
+    try { if ((New-Object System.Net.NetworkInformation.Ping).Send('1.1.1.1', 1500).Status -eq 'Success') { break } } catch {}
+    Start-Sleep -Seconds 10
+}
+
+function Step-Updates {
+    $round = [int]$st.UpdateRound + 1
+    Set-Current "Windows updates - round $round"
+    try {
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $session.ClientApplicationID = 'Electronic Fix Overnight'
+        $searcher = $session.CreateUpdateSearcher()
+        $crit = "IsInstalled=0 and IsHidden=0 and Type='Software'"
+        if ($st.Drivers) { $crit += " or IsInstalled=0 and IsHidden=0 and Type='Driver'" }
+        $found = $searcher.Search($crit)
+    } catch { Add-Result 'WARN' "Windows Update search failed: $($_.Exception.Message)"; return 'next' }
+    $coll = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($u in $found.Updates) {
+        if ($u.Title -match 'Preview|Feature update|Upgrade to Windows') { continue }
+        if ($u.InstallationBehavior.CanRequestUserInput) { continue }
+        if (-not $u.EulaAccepted) { try { $u.AcceptEula() } catch {} }
+        [void]$coll.Add($u)
+    }
+    if ($coll.Count -eq 0) {
+        if ($round -eq 1) { Add-Result 'INFO' 'Windows Update: already up to date' } else { Add-Result 'INFO' 'Windows Update: nothing left to install' }
+        return 'next'
+    }
+    Set-Current "Windows updates - round ${round}: downloading $($coll.Count)"
+    try { $dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll; [void]$dl.Download() } catch { Log "Download error: $($_.Exception.Message)" }
+    Set-Current "Windows updates - round ${round}: installing $($coll.Count)"
+    $ok = @(); $bad = @(); $reboot = $false
+    try {
+        $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll
+        $res = $inst.Install()
+        for ($i = 0; $i -lt $coll.Count; $i++) {
+            $code = $res.GetUpdateResult($i).ResultCode
+            if ($code -eq 2 -or $code -eq 3) { $ok += $coll.Item($i).Title } else { $bad += $coll.Item($i).Title }
+        }
+        $reboot = [bool]$res.RebootRequired
+    } catch { Add-Result 'WARN' "Windows Update install stopped: $($_.Exception.Message)" }
+    if ($ok.Count -gt 0) { Add-Result 'FIX' ("Windows updates installed (round $round) - $($ok.Count): " + (Short $ok)) }
+    foreach ($b in $bad) { Add-Result 'WARN' "Windows update failed: $b" }
+    $st.UpdateRound = $round
+    Save-State
+    if ($round -ge 6) { Add-Result 'INFO' 'Windows Update: stopped after 6 rounds - check for more in the morning'; if ($reboot) { $st.Index = [int]$st.Index + 1; Restart-Now 'finish installing updates' }; return 'next' }
+    if ($reboot) { Restart-Now 'finish installing updates' }
+    if ($ok.Count -eq 0) { return 'next' }
+    return 'again'
+}
+
+function Step-MemTest {
+    if (-not $st.MemPending) {
+        Set-Current 'Memory test - restarting into Windows Memory Diagnostic'
+        $st.MemPending = $true; $st.MemStarted = (Get-Date).ToString('o'); Save-State
+        $r = & bcdedit.exe /bootsequence '{memdiag}' 2>&1
+        if ($LASTEXITCODE -ne 0) { $st.MemPending = $false; Add-Result 'WARN' "Memory test could not be scheduled: $r"; return 'next' }
+        Restart-Now 'run the memory test'
+    }
+    Set-Current 'Memory test - reading the result'
+    $since = [datetime]$st.MemStarted
+    $ev = $null
+    for ($t = 0; $t -lt 20 -and -not $ev; $t++) {
+        $ev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-MemoryDiagnostics-Results'; StartTime = $since } -MaxEvents 1 -ErrorAction SilentlyContinue
+        if (-not $ev) { Start-Sleep -Seconds 30 }
+    }
+    $st.MemPending = $false
+    if (-not $ev) { Add-Result 'INFO' 'Memory test ran - Windows shows the result after someone signs in; it appears in the Re-check (Performance)' }
+    elseif ($ev.Message -match 'no errors') { Add-Result 'PASS' 'Memory test: no errors found' }
+    else { Add-Result 'FAIL' 'Memory test: ERRORS FOUND - the RAM needs replacing' }
+    return 'next'
+}
+
+function Step-Sfc {
+    Set-Current 'System file repair - DISM (15-30 minutes)'
+    $o1 = & dism.exe /Online /Cleanup-Image /RestoreHealth 2>&1 | Out-String
+    $dismOk = ($LASTEXITCODE -eq 0)
+    Set-Current 'System file repair - SFC'
+    $tmp = Join-Path $dir 'sfc.txt'
+    & cmd.exe /c "sfc /scannow > `"$tmp`"" | Out-Null
+    $o2 = ''
+    try { $o2 = [System.IO.File]::ReadAllText($tmp, [System.Text.Encoding]::Unicode) -replace "`0", '' } catch {}
+    if ($o2 -match 'did not find any integrity violations') { Add-Result 'PASS' 'System files: no problems found' }
+    elseif ($o2 -match 'successfully repaired') { Add-Result 'FIX' 'System file repair - damaged Windows files found and repaired' }
+    elseif ($o2 -match 'unable to fix') { Add-Result 'WARN' 'System file repair - some damaged files could not be fixed (a Windows repair install may be needed)' }
+    else { Add-Result 'INFO' 'System file repair ran (DISM + SFC)' }
+    if (-not $dismOk) { Log "DISM output: $o1" }
+    return 'next'
+}
+
+function Step-Chkdsk {
+    if ($st.SpotfixDone) { Add-Result 'FIX' 'Drive check - errors fixed during the restart'; return 'next' }
+    Set-Current 'Drive check (chkdsk scan)'
+    $o = & chkdsk.exe "$($env:SystemDrive)" /scan 2>&1 | Out-String
+    if ($o -match 'found no problems|no further action is required') { Add-Result 'PASS' 'Drive check: no file system errors'; return 'next' }
+    if ($o -match 'spotfix|found problems|errors found|corruption') {
+        Add-Result 'WARN' 'Drive check: file system errors found - fixing them with a restart'
+        $null = & cmd.exe /c "echo Y| chkdsk $($env:SystemDrive) /spotfix" 2>&1
+        $st.SpotfixDone = $true
+        Restart-Now 'fix drive errors'
+    }
+    Add-Result 'INFO' 'Drive check ran'
+    return 'next'
+}
+
+function Step-Defender {
+    try { $mp = Get-MpComputerStatus -ErrorAction Stop } catch { $mp = $null }
+    if (-not $mp -or -not $mp.AntivirusEnabled) { Add-Result 'WARN' 'Defender full scan skipped - Microsoft Defender is not the active antivirus'; return 'next' }
+    Set-Current 'Defender - updating virus definitions'
+    try { Update-MpSignature -ErrorAction Stop } catch { Log "Signature update: $($_.Exception.Message)" }
+    $start = Get-Date
+    Set-Current 'Defender full scan (1-3 hours)'
+    try { Start-MpScan -ScanType FullScan -ErrorAction Stop } catch { Add-Result 'WARN' "Defender full scan stopped: $($_.Exception.Message)"; return 'next' }
+    $hits = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge $start })
+    if ($hits.Count -eq 0) { Add-Result 'PASS' 'Defender full scan: no threats found' }
+    else {
+        try { Remove-MpThreat -ErrorAction SilentlyContinue } catch {}
+        $names = @($hits | ForEach-Object { (Get-MpThreat -ThreatID $_.ThreatID -ErrorAction SilentlyContinue).ThreatName } | Where-Object { $_ } | Sort-Object -Unique)
+        Add-Result 'FIX' ("Defender full scan - removed $($hits.Count) threat(s): " + (Short $names))
+    }
+    return 'next'
+}
+
+function Step-Finish {
+    Set-Current 'Finishing'
+    try {
+        if ($null -ne $st.Power.Standby) { & powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP STANDBYIDLE $st.Power.Standby | Out-Null }
+        if ($null -ne $st.Power.Hibernate) { & powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE $st.Power.Hibernate | Out-Null }
+        & powercfg.exe /setactive SCHEME_CURRENT | Out-Null
+    } catch {}
+    $st.Status = 'Done'; $st.Finished = (Get-Date).ToString('o'); $st.Current = 'Finished'
+    Save-State
+    $rows = foreach ($r in @($st.Results)) {
+        $c = '#5b6168'; if ($r.Status -eq 'FIX' -or $r.Status -eq 'PASS') { $c = '#167a45' } elseif ($r.Status -eq 'WARN' -or $r.Status -eq 'FAIL') { $c = '#a86400' }
+        "<tr><td style='color:$c;font-weight:600'>$($r.Status)</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$r.Text))</td></tr>"
+    }
+    $html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Overnight results</title><style>body{font-family:Segoe UI,Arial;max-width:900px;margin:24px auto;color:#22262b}h1{color:#cc0000}td{padding:6px 8px;border-bottom:1px solid #eee;vertical-align:top}</style></head><body>" +
+            "<h1>Electronic Fix - overnight results</h1><p>$env:COMPUTERNAME - started $(([datetime]$st.Started).ToString('MMM d h:mm tt')), finished $((Get-Date).ToString('MMM d h:mm tt')), $($st.Reboots) restart(s)</p><table>$($rows -join '')</table>" +
+            "<p>Open PC Checkup to add these to the report, then run the Re-check.</p></body></html>"
+    $out = Join-Path $dir 'Overnight results.html'
+    Set-Content -LiteralPath $out -Value $html -Encoding UTF8
+    try { Copy-Item -LiteralPath $out -Destination (Join-Path $env:PUBLIC 'Desktop\Electronic Fix - overnight results.html') -Force } catch {}
+    & schtasks.exe /Delete /TN 'Electronic Fix Overnight' /F | Out-Null
+    Log '---- all done'
+}
+
+while ($true) {
+    $st = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    if ($st.Status -ne 'Running') { exit }
+    $steps = @($st.Steps)
+    if ([int]$st.Index -ge $steps.Count) { Step-Finish; break }
+    $name = $steps[[int]$st.Index]
+    $r = 'next'
+    try {
+        switch ($name) {
+            'updates' { $r = Step-Updates }
+            'memtest' { $r = Step-MemTest }
+            'sfc'     { $r = Step-Sfc }
+            'chkdsk'  { $r = Step-Chkdsk }
+            'defender' { $r = Step-Defender }
+        }
+    } catch { Add-Result 'WARN' "$name step error: $($_.Exception.Message)" }
+    if ([int]$st.Reboots -ge 12) { Add-Result 'WARN' 'Stopped restarting after 12 restarts'; $st.Index = $steps.Count; Save-State; continue }
+    if ($r -ne 'again') { $st.Index = [int]$st.Index + 1; Save-State }
+}
+'@
+
+function Get-OvernightState {
+    if (-not (Test-Path -LiteralPath $script:OvnState)) { return $null }
+    try { return (Get-Content -LiteralPath $script:OvnState -Raw | ConvertFrom-Json) } catch { return $null }
+}
+function Save-OvernightState($St) { $St | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:OvnState -Encoding UTF8 }
+
+function Get-SleepValue([string]$Setting) {
+    $o = (& powercfg.exe /q SCHEME_CURRENT SUB_SLEEP $Setting 2>$null) -join "`n"
+    if ($o -match 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)') { return [Convert]::ToInt32($matches[1], 16) }
+    return $null
+}
+
+function Stop-Overnight([switch]$Quiet) {
+    $st = Get-OvernightState
+    & schtasks.exe /Delete /TN $script:OvnTask /F 2>$null | Out-Null
+    & shutdown.exe /a 2>$null | Out-Null
+    & bcdedit.exe /deletevalue '{bootmgr}' bootsequence 2>$null | Out-Null
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*ef-overnight.ps1*' })) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    if ($st) {
+        try {
+            if ($null -ne $st.Power.Standby) { & powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP STANDBYIDLE $st.Power.Standby | Out-Null }
+            if ($null -ne $st.Power.Hibernate) { & powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE $st.Power.Hibernate | Out-Null }
+            & powercfg.exe /setactive SCHEME_CURRENT | Out-Null
+        } catch {}
+        if ($st.Status -eq 'Running') { $st.Status = 'Stopped'; $st.Current = 'Stopped by the technician'; Save-OvernightState $st }
+    }
+    if (-not $Quiet) { Set-Status 'Overnight mode stopped.' }
+}
+
+# Brings overnight results into this session's report (runs when the tool opens)
+function Import-OvernightResults([switch]$AskRecheck) {
+    $st = Get-OvernightState
+    if (-not $st -or $st.Imported -or $st.Status -eq 'Running') { return $false }
+    foreach ($r in @($st.Results)) {
+        $s = switch ([string]$r.Status) { 'FIX' { 'FIX' } 'WARN' { 'WARN' } 'FAIL' { 'WARN' } default { 'INFO' } }
+        Add-FixEntry $s ([string]$r.Text)
+    }
+    $label = 'Overnight mode finished'; if ($st.Status -eq 'Stopped') { $label = 'Overnight mode was stopped early' }
+    Add-FixEntry INFO ("{0} - {1} restart(s)" -f $label, [int]$st.Reboots)
+    $st.Imported = $true
+    Save-OvernightState $st
+    $html = Join-Path $script:OvnDir 'Overnight results.html'
+    if (Test-Path -LiteralPath $html) {
+        try { Copy-Item -LiteralPath $html -Destination (Join-Path (Get-ReportFolder) ("{0}-{1}-OVERNIGHT.html" -f (Get-TicketKey), (Get-Date -Format 'yyyy-MM-dd'))) -Force } catch {}
+    }
+    Remove-Item -LiteralPath (Join-Path $env:PUBLIC 'Desktop\Electronic Fix - overnight results.html') -Force -ErrorAction SilentlyContinue
+    if ($AskRecheck) {
+        $fixes = @($st.Results | Where-Object { $_.Status -eq 'FIX' }).Count
+        $probs = @($st.Results | Where-Object { $_.Status -eq 'WARN' -or $_.Status -eq 'FAIL' }).Count
+        $r = $script:Ask.Show("$label.`r`n`r`n$fixes fix(es) done, $probs item(s) to look at - they are under Work Performed.`r`n`r`nRun the Re-check now for the before / after?", 'Overnight mode', 'YesNo', 'Question')
+        if ("$r" -eq 'Yes') { Set-Mode $rbOut; Select-Page 'Check'; [void](Invoke-UiAction 'Run checkup') }
+    }
+    return $true
+}
+
+function Show-OvernightMode {
+    $cur = Get-OvernightState
+    if ($cur -and $cur.Status -eq 'Running') {
+        $log = Join-Path $script:OvnDir 'overnight-log.txt'
+        $tail = ''
+        if (Test-Path -LiteralPath $log) { $tail = (Get-Content -LiteralPath $log -Tail 8 -ErrorAction SilentlyContinue) -join "`r`n" }
+        $done = @($cur.Results | Where-Object { $_.Status -eq 'FIX' }).Count
+        $r = $script:Ask.Show("Overnight mode is running.`r`n`r`nNow: $($cur.Current)`r`nStep $([int]$cur.Index + 1) of $(@($cur.Steps).Count) - $([int]$cur.Reboots) restart(s) so far - $done fix(es) done.`r`n`r`nLatest:`r`n$tail`r`n`r`nStop overnight mode now?", 'Overnight mode', 'YesNo', 'Information')
+        if ("$r" -eq 'Yes') { Stop-Overnight; [void](Import-OvernightResults) }
+        return
+    }
+    if ($cur -and -not $cur.Imported) { [void](Import-OvernightResults -AskRecheck); return }
+    if (-not $script:IsAdmin) { [void]$script:Ask.Show('Overnight mode needs Administrator rights - start the tool with Run-Checkup.bat.', 'Overnight mode', 'OK', 'Warning'); return }
+
+    $items = @(
+        [pscustomobject]@{ Text = 'Full service first (cleanup, startup apps, pop-ups, checkup)'; Detail = 'Now, about 10 minutes - before the first restart'; Checked = $true }
+        [pscustomobject]@{ Text = 'Windows updates (restarts as many times as needed)'; Detail = '30 min - 3 hours'; Checked = $true }
+        [pscustomobject]@{ Text = 'Driver updates from Windows Update'; Detail = 'Part of the update rounds'; Checked = $true }
+        [pscustomobject]@{ Text = 'Memory test (Windows Memory Diagnostic)'; Detail = '1 restart, 15-40 minutes'; Checked = $true }
+        [pscustomobject]@{ Text = 'System file repair (DISM + SFC)'; Detail = '20-40 minutes'; Checked = $true }
+        [pscustomobject]@{ Text = 'Drive check (fixes errors with a restart if needed)'; Detail = '5-20 minutes'; Checked = $true }
+        [pscustomobject]@{ Text = 'Microsoft Defender full scan'; Detail = '1-3 hours'; Checked = $true }
+    )
+    $sel = Show-Checklist -Title 'Overnight mode' -Columns 'Do overnight', 'Time' -ApplyText 'Start overnight mode' -Items $items `
+        -Intro "Runs everything below by itself, restarting as needed - no one has to sign in. In the morning, open PC Checkup: the results go straight into the report.`r`nLeave the PC plugged in and online. Close the customer's programs first."
+    if ($null -eq $sel) { return }
+    $steps = @()
+    if ($sel[1] -or $sel[2]) { $steps += 'updates' }
+    if ($sel[3]) { $steps += 'memtest' }
+    if ($sel[4]) { $steps += 'sfc' }
+    if ($sel[5]) { $steps += 'chkdsk' }
+    if ($sel[6]) { $steps += 'defender' }
+    if ($steps.Count -eq 0 -and -not $sel[0]) { return }
+
+    $warn = @()
+    $bat = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+    if ($bat.Count -gt 0 -and @($bat | Where-Object { $_.BatteryStatus -eq 2 -or $_.BatteryStatus -eq 6 }).Count -eq 0) { $warn += '- The laptop is on battery - plug in the charger.' }
+    Update-NetStatus
+    if (-not $script:Online) { $warn += '- No internet - Windows updates and virus definitions will fail.' }
+    $free = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'" -ErrorAction SilentlyContinue).FreeSpace
+    if ($free -and $free -lt 15GB) { $warn += "- Only $(Format-Size $free) free on $env:SystemDrive - updates need about 15 GB." }
+    try { if (@(Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop).KeyProtector | Where-Object { $_.KeyProtectorType -match 'Pin' }) { $warn += '- BitLocker asks for a PIN at start-up - the restarts will stop at the PIN screen.' } } catch {}
+    $msg = "Start overnight mode?`r`n`r`nThe PC will restart several times by itself. Don't unplug it or remove the USB drive until the morning (the overnight part runs from the PC itself)."
+    if ($warn.Count -gt 0) { $msg += "`r`n`r`nCheck first:`r`n" + ($warn -join "`r`n") }
+    $r = $script:Ask.Show($msg, 'Overnight mode', 'YesNo', 'Question')
+    if ("$r" -ne 'Yes') { return }
+
+    if ($sel[0]) {
+        if (-not $rbOut.Checked) { Set-Mode $rbIn }
+        Invoke-FullService -NoAsk
+    }
+    if ($steps.Count -eq 0) { return }
+
+    New-Item -ItemType Directory -Path $script:OvnDir -Force | Out-Null
+    $engine = Join-Path $script:OvnDir 'ef-overnight.ps1'
+    Set-Content -LiteralPath $engine -Value $script:OvernightEngine -Encoding UTF8
+    Remove-Item -LiteralPath (Join-Path $script:OvnDir 'overnight-log.txt') -Force -ErrorAction SilentlyContinue
+    $evening = @($script:FixLog | Where-Object { $_.Status -eq 'FIX' -or $_.Status -eq 'WARN' } | ForEach-Object { [pscustomobject]@{ Status = $_.Status; Text = "$($_.Text) (evening)" } })
+    $power = [pscustomobject]@{ Standby = (Get-SleepValue 'STANDBYIDLE'); Hibernate = (Get-SleepValue 'HIBERNATEIDLE') }
+    $st = [pscustomobject]@{
+        Status = 'Running'; Steps = $steps; Index = 0; UpdateRound = 0; Drivers = [bool]$sel[2]; Reboots = 0
+        MemPending = $false; MemStarted = ''; SpotfixDone = $false; Started = (Get-Date).ToString('o'); Finished = ''
+        Current = 'Starting'; Results = $evening; Power = $power; Imported = $false; Computer = $env:COMPUTERNAME
+    }
+    Save-OvernightState $st
+    & powercfg.exe /change standby-timeout-ac 0 | Out-Null
+    & powercfg.exe /change hibernate-timeout-ac 0 | Out-Null
+    try {
+        $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$engine`""
+        $trg = New-ScheduledTaskTrigger -AtStartup
+        $trg.Delay = 'PT1M'
+        $pri = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $script:OvnTask -Action $act -Trigger $trg -Principal $pri -Settings $set -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $script:OvnTask -ErrorAction Stop
+    } catch {
+        Stop-Overnight -Quiet
+        Remove-Item -LiteralPath $script:OvnState -Force -ErrorAction SilentlyContinue
+        [void]$script:Ask.Show("Overnight mode could not start: $($_.Exception.Message)", 'Overnight mode', 'OK', 'Warning')
+        return
+    }
+    $names = @{ updates = 'Windows updates'; memtest = 'memory test'; sfc = 'system file repair'; chkdsk = 'drive check'; defender = 'Defender full scan' }
+    Add-FixEntry INFO ('Overnight mode started: ' + (($steps | ForEach-Object { $names[$_] }) -join ', '))
+    [void]$script:Ask.Show("Overnight mode is running.`r`n`r`nIt works in the background and restarts the PC when needed - you can close this tool now.`r`n`r`nTomorrow: open PC Checkup, the results go into the report, then run the Re-check.", 'Overnight mode', 'OK', 'Information')
+    Set-Status 'Overnight mode is running.'
+}
+
 # ================================================================== UI
 $tests = [ordered]@{
     'System information'       = 'Test-SystemInfo'
     'Performance / slowness'   = 'Test-Performance'
+    'Speed score (about 40 sec)' = 'Test-SpeedScore'
     'Temperatures'             = 'Test-Temperature'
     'Graphics card (GPU)'      = 'Test-Gpu'
     'Drivers (Device Manager)' = 'Test-Drivers'
@@ -5085,7 +5917,7 @@ $hwList = @(
 foreach ($h in $hwList) { Register-Action $h[0] $h[1] $h[2] }
 
 $script:FixSections = [ordered]@{
-    'Start here'         = @('FULL SERVICE (one click)', 'Create restore point', 'Fix all safe issues (from the checkup)')
+    'Start here'         = @('FULL SERVICE (one click)', 'Overnight mode...', 'Create restore point', 'Fix all safe issues (from the checkup)')
     'Speed & clean-up'   = @('Startup apps...', 'Cleaner (temp files, browser cache)...', 'Remove programs / bloatware...', 'Turn off ads, tips and pop-ups...', 'Power plan: Balanced')
     'Malware & browsers' = @('Malware cleanup...', 'Malware hiding places...', 'Remove browser extensions...', 'Reset browsers (hijacked search)')
     'Windows repair'     = @('Install Windows updates', 'Find and install missing drivers', 'Windows repairs (clock, printing, sound...)', 'System file repair (DISM + SFC)', 'Drive repair (errors, optimize, old Windows)', 'Fix Windows Update', 'Explain blue screen crashes')
@@ -5094,11 +5926,14 @@ $script:FixSections = [ordered]@{
 $script:ToolSections = [ordered]@{
     'Customer data' = @('Back up customer data...', 'Restore from backup...')
     'Software'      = @('Install apps...', 'Update everything')
-    'Windows'       = @('Reset or reinstall Windows...', 'Memory test (restarts PC)', 'Add Electronic Fix to Windows...')
+    'Windows'       = @('Before-reinstall rescue...', 'Reset or reinstall Windows...', 'After reinstall: put things back...', 'Memory test (restarts PC)', 'Add Electronic Fix to Windows...')
     'This tool'     = @('Check for tool updates', 'Settings (prices, apps, shop info)')
 }
 
 Register-Action 'FULL SERVICE (one click)' { Invoke-FullService } 'everything one click full service tune up'
+Register-Action 'Overnight mode...' { Show-OvernightMode } 'overnight night unattended updates restart memory test defender full scan'
+Register-Action 'Before-reinstall rescue...' { Show-RescueSheet } 'rescue reinstall reset product key bitlocker wifi passwords office printers'
+Register-Action 'After reinstall: put things back...' { Show-RescueRestore } 'restore reinstall wifi apps programs put back'
 Register-Action 'Create restore point' $FixRestorePoint 'restore point backup undo'
 Register-Action 'Fix all safe issues (from the checkup)' { Invoke-FixAllSafe } 'fix all safe'
 Register-Action 'Startup apps...' { Show-StartupManager } 'slow boot startup'
@@ -5733,6 +6568,7 @@ function Build-SearchIndex {
         'Temperatures' = 'heat hot fan overheating'; 'Graphics card (GPU)' = 'video gpu graphics'
         'Malware hiding places' = 'virus malware startup'; 'Bloatware & scam check' = 'bloat scam toolbar'
         'Windows & security' = 'antivirus defender firewall updates activation'; 'Crash history' = 'bsod blue screen crash'
+        'Speed score (about 40 sec)' = 'benchmark speed fast slow startup boot time'
     }
     foreach ($cb in $boxes) {
         [void]$idx.Add([pscustomobject]@{ Name = $cb.Text; Kind = 'test'; Page = 'Check'; Ref = $cb; Text = ($cb.Text + ' test check ' + [string]$testKeys[$cb.Text]).ToLower() })
@@ -6085,6 +6921,13 @@ $form.Add_Shown({
     if ($script:Online -or ([string]$script:Settings.UpdateUrl -notmatch '^https?://')) {
         try { Invoke-ToolUpdateCheck $false } catch {}
     }
+    try {
+        $ovn = Get-OvernightState
+        if ($ovn -and $ovn.Status -eq 'Running') {
+            $out.AddHeader('Overnight mode')
+            $out.AddRow('INFO', 'Overnight mode is still running', "Now: $($ovn.Current) - Fix > Overnight mode to see progress or stop it")
+        } elseif ($ovn -and -not $ovn.Imported) { [void](Import-OvernightResults -AskRecheck) }
+    } catch {}
 })
 $form.Add_FormClosed({ $netTimer.Stop(); $monTimer.Stop(); $script:CancelReq = $true })
 [void]$form.ShowDialog()

@@ -1,4 +1,4 @@
-ELECTRONIC FIX - PC CHECKUP  v9.1
+ELECTRONIC FIX - PC CHECKUP  v10.0
 ==================================
 
 HOW TO RUN
@@ -15,6 +15,30 @@ HOW TO RUN
      ...-CUSTOMER.html  plain-English summary with your logo (opens to print/PDF)
      ...-TECH.html      full technical details for the bench
    (plus ...-BATTERY.html for laptops)
+
+NEW IN v10
+- Overnight mode (Fix page > Start here): runs Windows updates (restarting
+  as many times as needed), driver updates, a memory test, DISM + SFC, a drive
+  check and a Defender full scan by itself - nobody has to sign in. It can do
+  the full service first. Next morning, open PC Checkup: the results go
+  straight into Work Performed and it offers the Re-check. Open Overnight
+  mode again while it runs to see progress or stop it. Leave the PC plugged
+  in and online. (It runs as a hidden Windows task and removes itself when
+  done; sleep settings are put back.)
+- Before-reinstall rescue (Tools page): one sheet with the Windows key and
+  activation type, BitLocker recovery keys, user accounts, Office, Wi-Fi
+  passwords, printers (with IP addresses), fixed IP / DNS / mapped drives,
+  which browsers are signed in, the program list, a picture of the desktop,
+  and optionally the drivers. Saved in Reports\Rescue - it has passwords and
+  keys, so delete it after the job. Reset or reinstall Windows offers it first.
+- After reinstall: put things back (Tools page): adds the saved Wi-Fi networks
+  and reinstalls the programs from the rescue folder.
+- Speed score (new test, about 40 seconds): processor (one core and all
+  cores), drive speed for large and small files, and Windows' own start-up
+  time. 100 = a typical modern laptop with an SSD. At pickup the customer
+  report shows wins like "Starts up 3.0x faster (94 -> 31 seconds)".
+  Tip: restart the PC and wait 2 minutes before the pickup check so the
+  start-up time is fresh.
 
 NEW IN v9 - EASIER TO GET AROUND
 - Left side: Check, Fix, Hardware, Tools and Settings pages.
